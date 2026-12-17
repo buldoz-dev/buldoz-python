@@ -15,6 +15,15 @@ long in its driver's ``lag_s``; the checks that search for an object just
 created (by owner tags, ``ListResource``) then ask again for that long before
 concluding. Reads by identifier are never waited for.
 
+Throttling: the kit calls the provider as the engine does, so a throttled
+answer (extension: an ``Error`` of class ``THROTTLED``, a ``Partial`` observe
+page; plain: an error diagnostic the engine classifies as throttling) is asked
+again after its ``retry_after`` (else a growing pause) for up to
+``THROTTLE_BUDGET_S`` (05 § Error taxonomy; real AWS throttled the kit's SQS
+calls, M4 night of 12-17), except a plain ``ApplyResourceChange`` (no client
+token: asked again, a create may happen twice). The checks of injected error
+classes see every answer as it comes (``as_is()``).
+
 Plain mode (05 § Operation mapping, fallback column): ``PLAIN_CHECKS`` with
 ``PlainKit`` exercise the tfplugin6 surface every Terraform provider serves,
 as a plain Terraform tool would use it. The driver then also implements
@@ -25,11 +34,12 @@ values like Terraform does (real cty unknowns in plans); the default
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -50,6 +60,11 @@ TAXONOMY = {
 }
 
 
+THROTTLE_BUDGET_S = 60.0  # how long one call is asked again while the provider throttles
+# throttling diagnostics, as the engine's default plain-provider table classifies them (05 § Errors in fallback)
+_THROTTLED_DIAGNOSTIC = re.compile(r"(?i)throttl|rate exceeded|too many requests|RequestLimitExceeded|SlowDown")
+
+
 class ContractViolation(AssertionError):
     pass
 
@@ -57,6 +72,89 @@ class ContractViolation(AssertionError):
 def require(condition: Any, message: str) -> None:
     if not condition:
         raise ContractViolation(message)
+
+
+def _throttled_error(message: Any) -> float | None:
+    """Extension answer: the ``retry_after`` of a ``THROTTLED`` error (0.0 when
+    it gives none), else None."""
+    error = None
+    if "result" in message.DESCRIPTOR.oneofs_by_name:
+        kind = message.WhichOneof("result")
+        if kind == "error":
+            error = message.error
+        elif kind == "partial":  # an observe page that failed
+            error = message.partial.error
+    elif "error" in message.DESCRIPTOR.fields_by_name and message.HasField("error"):
+        error = message.error
+    if error is None or getattr(error, "class") != pb.Error.THROTTLED:
+        return None
+    return error.retry_after.ToTimedelta().total_seconds() if error.HasField("retry_after") else 0.0
+
+
+def _throttled_diagnostic(message: Any) -> float | None:
+    """Plain answer: 0.0 when an error diagnostic is a throttling one (tfplugin6
+    carries no retry_after), else None."""
+    for name in ("diagnostics", "diagnostic"):
+        if name in message.DESCRIPTOR.fields_by_name:
+            for d in getattr(message, name):
+                if d.severity == tf.Diagnostic.ERROR and _THROTTLED_DIAGNOSTIC.search(f"{d.summary} {d.detail}"):
+                    return 0.0
+    return None
+
+
+class _Retrying:
+    """A stub whose calls are made again while the answer is throttled, as the
+    engine's executor does: after the answer's ``retry_after``, else a pause
+    doubling from 0.25 s to 4 s, for up to ``THROTTLE_BUDGET_S``; then the last
+    answer is returned (the check fails on it). A streamed answer comes back as
+    a list. While ``owner.retrying`` is False, and for the ``once`` methods,
+    every answer as it comes."""
+
+    def __init__(self, stub: Any, owner: Any, throttled: Callable[[Any], float | None],
+                 once: frozenset[str] = frozenset()):
+        self._stub = stub
+        self._owner = owner
+        self._throttled = throttled
+        self._once = once
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(self._stub, name)
+        if name in self._once:
+            return method
+
+        def call(request: Any, *args: Any, **kwargs: Any) -> Any:
+            deadline = time.monotonic() + THROTTLE_BUDGET_S
+            pause = 0.25
+            while True:
+                answer = method(request, *args, **kwargs)
+                if not hasattr(answer, "DESCRIPTOR"):  # a stream
+                    answer = list(answer)
+                if not self._owner.retrying:
+                    return answer
+                messages = answer if isinstance(answer, list) else [answer]
+                waits = [w for w in map(self._throttled, messages) if w is not None]
+                now = time.monotonic()
+                if not waits or now >= deadline:
+                    return answer
+                time.sleep(min(max(waits) or pause, deadline - now))
+                pause = min(pause * 2, 4.0)
+
+        return call
+
+
+class _Throttling:
+    """``retrying`` and ``as_is()`` of both kits."""
+
+    retrying = True
+
+    @contextlib.contextmanager
+    def as_is(self) -> Iterator[None]:
+        """Within: throttled answers are not asked again (checks of injected error classes)."""
+        self.retrying = False
+        try:
+            yield
+        finally:
+            self.retrying = True
 
 
 @dataclass
@@ -109,9 +207,9 @@ class PlainDriver(Driver, Protocol):
         ...
 
 
-class Kit:
+class Kit(_Throttling):
     def __init__(self, channel: Any, driver: Driver):
-        self.stub = pb_grpc.ExtensionStub(channel)
+        self.stub = _Retrying(pb_grpc.ExtensionStub(channel), self, _throttled_error)
         self.driver = driver
         self.backend = pb.BackendConfig(backend_id=driver.backend_id, config=_jv(driver.config))
         self._codec: pb.OwnershipCodec | None = None
@@ -364,8 +462,9 @@ def check_error_classes(kit: Kit) -> None:
     sample = kit.sample("tagged")
     for name in kit.driver.injectable_classes():
         kit.driver.inject("create", sample.type, name)
-        result = kit.apply(pb.ApplyRequest.CREATE, sample.type, desired=sample.desired("err"),
-                           tags=kit.markers("kit-err", "err"), token=uuid.uuid4().hex)
+        with kit.as_is():  # an injected Throttled must come back, not be retried away
+            result = kit.apply(pb.ApplyRequest.CREATE, sample.type, desired=sample.desired("err"),
+                               tags=kit.markers("kit-err", "err"), token=uuid.uuid4().hex)
         require(result.WhichOneof("result") == "error", f"{name}: injected failure not reported ({result})")
         got = pb.Error.Class.Name(getattr(result.error, "class"))
         require(got == TAXONOMY[name], f"{name}: provider reported {got}, want {TAXONOMY[name]}")
@@ -403,14 +502,17 @@ def _no_errors(diagnostics: Any, what: str) -> None:
     require(not errors, f"{what}: " + "; ".join(f"{d.summary} ({d.detail})" for d in errors))
 
 
-class PlainKit:
+class PlainKit(_Throttling):
     """Drives the tfplugin6 surface like a plain Terraform tool, in JSON or
-    msgpack ``DynamicValue``s."""
+    msgpack ``DynamicValue``s (throttled answers asked again, as the engine does)."""
 
     def __init__(self, channel: Any, driver: PlainDriver, encoding: str = "json"):
         if encoding not in ("json", "msgpack"):
             raise ValueError(f"encoding must be json or msgpack, not {encoding!r}")
-        self.stub = tf_grpc.ProviderStub(channel)
+        # ApplyResourceChange is not asked again: tfplugin6 has no client token, and a
+        # create throttled after it succeeded (its read-back) would create a second object
+        self.stub = _Retrying(tf_grpc.ProviderStub(channel), self, _throttled_diagnostic,
+                              once=frozenset({"ApplyResourceChange"}))
         self.driver = driver
         self.encoding = encoding
         self._schema: Any = None
@@ -703,7 +805,8 @@ def plain_check_fault_diagnostics(kit: PlainKit) -> None:
         code = kit.driver.inject("create", sample.type, name)
         config = kit.config(tf_type, sample.desired("fault"))
         plan = kit.plan(tf_type, None, config)
-        applied = kit.apply(tf_type, None, plan, config)
+        with kit.as_is():  # an injected Throttled must come back, not be retried away
+            applied = kit.apply(tf_type, None, plan, config)
         errors = _errors(applied.diagnostics)
         require(errors, f"{name}: injected failure not reported as an error diagnostic")
         require(errors[0].summary, f"{name}: empty diagnostic summary")
