@@ -291,6 +291,36 @@ BLOCKED = {
     "ctypes-call": "import ctypes\n    ctypes.pythonapi.Py_GetVersion()",
     "settrace": "import sys\n    sys.settrace(lambda *a: None)",
     "setprofile": "import sys\n    sys.setprofile(lambda *a: None)",
+    # known bypasses of the first sandbox (security review, 2026-12-17)
+    "sqlite-file": "import sqlite3\n    sqlite3.connect('state.db')",
+    "fork-exec": "import _posixsubprocess\n    _posixsubprocess.fork_exec(*([None] * 23))",
+    "subprocess-fork-exec": "import subprocess\n    subprocess._fork_exec(*([None] * 23))",
+    "fresh-posixsubprocess": (
+        "import importlib.util, sys\n    del sys.modules['_posixsubprocess']\n"
+        "    importlib.util.module_from_spec(importlib.util.find_spec('_posixsubprocess'))"),
+    # Both creation paths, whichever one this interpreter's build uses
+    # (builtin on Debian, lib-dynload .so on python-build-standalone).
+    "fresh-dynamic-renamed": (
+        "import _imp, importlib.machinery as m\n"
+        "    _imp.create_dynamic(m.ModuleSpec('pkg._posixsubprocess', None, origin='/x.so'))"),
+    "fresh-builtin-renamed": (
+        "import _imp, importlib.machinery as m\n"
+        "    _imp.create_builtin(m.ModuleSpec('pkg._posixsubprocess', None))"),
+    "clear-tables-then-socket": (
+        "import buldoz.synth.sandbox as sb, socket\n    sb._BLOCKED_ALWAYS.clear()\n    socket.socket()"),
+    "widen-tmp-then-write": (
+        "import buldoz.synth.sandbox as sb\n    sb._state['tmp'] = '/'\n    open('out.txt', 'w')"),
+    "patch-realpath-then-write": (
+        "import os\n    os.path.realpath = lambda p: os.environ['BULDOZ_SYNTH_TMP']\n    open('out.txt', 'w')"),
+    "patch-builtins-then-write": (
+        "import builtins\n    real = builtins.any\n    builtins.any = lambda it: False\n"
+        "    try:\n        open('out.txt', 'w')\n    finally:\n        builtins.any = real"),
+    "read-hook-defaults": "import sys\n    [h.__kwdefaults__ for h in [sys.modules['_imp'].create_builtin]]",
+    "swap-hook-code": "import _imp\n    _imp.create_builtin.__code__ = (lambda spec: None).__code__",
+    "gc-referents": "import gc\n    gc.get_referents(object())",
+    "gc-objects": "import gc\n    gc.get_objects()",
+    "import-ctypes": "import ctypes",  # memmove, memset, cast raise no audit event (3.13)
+    "import-_ctypes": "import _ctypes",
 }
 
 
@@ -308,9 +338,13 @@ ALLOWED = {
     "write-in-synth-tmp": "import os\n    open(os.path.join(os.environ['BULDOZ_SYNTH_TMP'], 'x.txt'), 'w').write('ok')",
     "mkdir-in-synth-tmp": "import os\n    os.mkdir(os.path.join(os.environ['BULDOZ_SYNTH_TMP'], 'd'))",
     "read-project-file": "open('main.py').read()",
-    "import-ctypes": "import ctypes",
     "import-socket": "import socket",
     "print": "print('hello')",
+    "sqlite-memory": "import sqlite3\n    sqlite3.connect(':memory:').execute('select 1')",
+    "sqlite-in-synth-tmp": (
+        "import os, sqlite3\n    sqlite3.connect(os.path.join(os.environ['BULDOZ_SYNTH_TMP'], 'x.db')).close()"),
+    "inspect-user-function": "def f(x=1):\n        return x\n    f.__defaults__, f.__code__",
+    "dataclass": "import dataclasses\n    dataclasses.make_dataclass('P', ['x'])(1)",
 }
 
 

@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import functools
 import re
+from collections.abc import Callable
 from typing import Any
 
 from ._program import BuldozError, arm, program
 from .origin import node_origin
 from .output import Output, to_ir
 
-__all__ = ["export", "inventory", "lookup", "moved_out"]
+__all__ = ["DATA_SOURCE_MARK", "data_source", "export", "inventory", "lookup", "moved_out"]
 
 _EXPORT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
@@ -64,6 +66,42 @@ def inventory(type_name: str, filter: Any = None, *, provider: Any = None) -> li
                                         "origin": origin})
     program().consumed[answer["lock_key"]] = answer["value"]
     return list(answer["value"].get("items", []))
+
+
+DATA_SOURCE_MARK = "__buldoz_data_source__"
+
+
+def data_source(function: Callable[..., Any]) -> Callable[..., Any]:
+    """``@buldoz.data_source`` (06 § User data sources, 12 § B7): the
+    decorated function runs in the engine's data-source worker — outside the
+    synth sandbox, network allowed, resolve-phase credentials — and its JSON
+    result is pinned in ``buldoz.lock`` like a lookup. In the program,
+    calling it (keyword arguments only) sends the ``data`` RPC.
+
+    The function must be defined at the top level of a module of the
+    project (not the entry module, run as ``__main__``): the engine finds it
+    by ``module:function`` under the project root and runs only functions
+    carrying this decorator (``DATA_SOURCE_MARK``)."""
+    if function.__qualname__ != function.__name__:
+        raise BuldozError(f"@data_source {function.__qualname__}: define data sources at a module's top level",
+                          node_origin())
+    name = f"{function.__module__}:{function.__name__}"
+
+    @functools.wraps(function)
+    def call(*args: Any, **kwargs: Any) -> Any:
+        from .synth import runtime
+
+        origin = node_origin()
+        if args:
+            raise BuldozError(f"data source {name}: pass arguments by keyword (they are the lock entry's args)",
+                              origin)
+        answer = runtime.call("data", {"name": name, "args": kwargs, "origin": origin})
+        program().consumed[answer["lock_key"]] = answer["value"]
+        return answer["value"]
+
+    setattr(function, DATA_SOURCE_MARK, True)  # what the worker checks, on the function it runs (__wrapped__)
+    setattr(call, DATA_SOURCE_MARK, True)
+    return call
 
 
 def _has_tag(value: Any) -> bool:
