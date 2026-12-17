@@ -57,3 +57,47 @@ def test_entry_bytes_hash_or_value_hash(tmp_path):
     with pytest.raises(RegistryError) as excinfo:
         Bundle.open(tmp_path).entry(template["type"])
     assert [d.code for d in excinfo.value.diagnostics] == ["registry.entry_hash_mismatch"]
+
+
+def _bundle_with_index(tmp_path, index: dict) -> Path:
+    from buldoz_core.hashing import digest_bytes
+    from buldoz_core.jcs import canonicalize
+
+    write_bundle(tmp_path, ns="fake", version="1", entries=[_template()])
+    data = canonicalize(index)
+    (tmp_path / "index.json").write_bytes(data)
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    manifest["root"] = digest_bytes(data)
+    (tmp_path / "manifest.json").write_bytes(canonicalize(manifest))
+    return tmp_path
+
+
+def test_index_hashes_must_be_hashes(tmp_path):
+    """An index value names a file under types/: a value without "sha256:"
+    (IndexError before) or with a path (a read outside the bundle) is refused."""
+    import pytest
+
+    from buldoz_core.registry import Bundle, RegistryError
+
+    for bad in ("nocolon", "sha256:../../../etc/passwd", "sha256:" + "A" * 64):
+        with pytest.raises(RegistryError) as excinfo:
+            Bundle.open(_bundle_with_index(tmp_path, {"fake:Opaque": bad}))
+        assert [d.code for d in excinfo.value.diagnostics] == ["registry.index_invalid"]
+
+
+def test_unreadable_entry_and_side_file_are_registry_errors(tmp_path):
+    import pytest
+
+    from buldoz_core.registry import Bundle, RegistryError
+
+    template = _template()
+    write_bundle(tmp_path, ns="fake", version="1", entries=[template])
+    bundle = Bundle.open(tmp_path)
+    (tmp_path / "types" / (bundle.index[template["type"]].split(":", 1)[1] + ".json")).write_bytes(b"\xff{not json")
+    with pytest.raises(RegistryError, match="not JSON"):
+        bundle.entry(template["type"])
+    (tmp_path / "provenance.json").write_bytes(b"{")
+    with pytest.raises(RegistryError):
+        bundle.side_file("provenance.json")
+    with pytest.raises(RegistryError):
+        bundle.side_file("missing.json")

@@ -30,7 +30,7 @@ from typing import Any
 
 from . import schema
 from .diagnostics import Diagnostic, ValidationFailed
-from .hashing import digest, digest_bytes
+from .hashing import digest, digest_bytes, is_hash
 from .jcs import canonicalize
 
 __all__ = ["Bundle", "RegistryError", "registry_entry_schema", "write_bundle"]
@@ -114,6 +114,11 @@ class Bundle:
             raise RegistryError.one("registry.index_invalid", f"{path}/index.json: {exc}") from None
         if not isinstance(index, dict) or not all(isinstance(v, str) for v in index.values()):
             raise RegistryError.one("registry.index_invalid", "index.json must map type names to entry hashes")
+        for type_name, entry_hash in index.items():
+            if not is_hash(entry_hash):  # it names a file: never a path, never without its "sha256:"
+                raise RegistryError.one(
+                    "registry.index_invalid", f"index.json: {type_name!r} has no sha256:<hex> entry hash", (type_name,)
+                )
         canonical = raw_index.rstrip(b"\n")
         if canonicalize(index) != canonical:
             raise RegistryError.one("registry.index_invalid", "index.json is not stored as its JCS bytes")
@@ -166,7 +171,10 @@ class Bundle:
             raw = file.read_bytes()
         except FileNotFoundError:
             raise RegistryError.one("registry.entry_missing", f"{file} is missing") from None
-        entry = json.loads(raw)
+        try:
+            entry = json.loads(raw)
+        except ValueError as exc:  # UnicodeDecodeError included
+            raise RegistryError.one("registry.entry_hash_mismatch", f"{type_name}: {file} is not JSON ({exc})") from None
         # Entries are stored as their JCS bytes, so hashing the bytes is
         # enough: equal to the index hash, they are the bytes that were hashed
         # into it (content addressing). An entry stored otherwise (pretty-
@@ -195,8 +203,11 @@ class Bundle:
         file = self.path / relpath
         if self.on_read:
             self.on_read(file)
-        data = file.read_bytes()
-        value = json.loads(data)
+        try:
+            data = file.read_bytes()
+            value = json.loads(data)
+        except (OSError, ValueError) as exc:
+            raise RegistryError.one("registry.file_hash_mismatch", f"{relpath}: {exc}") from None
         if expected is not None and expected != digest_bytes(data) and expected != digest(value):
             raise RegistryError.one("registry.file_hash_mismatch", f"{relpath} does not match manifest.files")
         return value
