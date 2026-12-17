@@ -17,11 +17,34 @@ Rules implemented (RFC 8785 section 3):
   canonicalize(json.loads(canonicalize(x))) == canonicalize(x). Values are
   never rounded in practice because IR validation refuses integers outside
   +-(2**53 - 1) (ir.number_out_of_range).
+
+Fast path. ``json.dumps(sort_keys=True, separators=(",", ":"),
+ensure_ascii=False)`` (C code, ~10x faster) produces exactly these bytes
+when the value passes ``_fast_ok``, and the reference implementation below
+runs otherwise:
+
+- types are exactly dict (str keys), list, str, int, float, bool, None, so
+  json emits nothing but the JSON forms above;
+- no key holds a character above U+FFFF: json sorts keys by code point,
+  which is the UTF-16 code unit order for BMP-only strings (the two orders
+  differ only between a supplementary character and U+E000..U+FFFF);
+- every int is within +-2**53, where the double is exact and int's repr is
+  its ES spelling; every float is spelled by repr exactly as ``_number``
+  spells it (checked per float: 1.0, -0.0, 1e+16, 1e-05 fall back);
+- json escapes strings as JCS does with ensure_ascii=False (", \\, \\b
+  \\t \\n \\f \\r, other controls as lowercase \\u00hh, nothing else);
+  a lone surrogate (json would copy it) falls back, and the reference
+  refuses it.
+
+tests/test_jcs_fast.py checks the equivalence on random values and the
+RFC 8785 vectors.
 """
 
 from __future__ import annotations
 
+import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -53,9 +76,67 @@ def canonicalize(value: Any) -> bytes:
 
 def canonical_str(value: Any) -> str:
     """Return the canonical form as a str (canonicalize() is this, encoded)."""
+    text = _fast(value)
+    if text is not None:
+        return text
+    return _reference(value)
+
+
+def _reference(value: Any) -> str:
     out: list[str] = []
     _write(value, out, ())
     return "".join(out)
+
+
+# --------------------------------------------------------------------------- fast path
+
+_SAFE = 2**53  # integers up to here are exact doubles: repr(int) is the ES spelling
+_ENCODE = json.JSONEncoder(ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")).encode
+_SURROGATE = re.compile("[\ud800-\udfff]")
+_ABOVE_BMP = re.compile("[\U00010000-\U0010ffff]")
+
+
+def _fast(value: Any) -> str | None:
+    """The canonical form through json.dumps, or None where it could differ
+    (module docstring)."""
+    try:
+        text = _ENCODE(value)  # first: refuses cycles, which _fast_ok would walk forever
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not _fast_ok(value):
+        return None
+    if not text.isascii() and _SURROGATE.search(text):
+        return None
+    return text
+
+
+def _fast_ok(value: Any) -> bool:
+    stack = [value]
+    pop, extend = stack.pop, stack.extend
+    while stack:
+        item = pop()
+        kind = type(item)
+        if kind is str or kind is bool or item is None:
+            continue
+        if kind is dict:
+            for key in item:
+                if type(key) is not str or (not key.isascii() and _ABOVE_BMP.search(key)):
+                    return False
+            extend(item.values())
+        elif kind is list:
+            extend(item)
+        elif kind is int:
+            if not -_SAFE <= item <= _SAFE:
+                return False
+        elif kind is float:
+            if not math.isfinite(item) or float.__repr__(item) != _number(item, ()):
+                return False
+        else:
+            return False
+    return True
+
+
+# --------------------------------------------------------------------------- reference
 
 
 def _write(value: Any, out: list[str], path: tuple) -> None:
