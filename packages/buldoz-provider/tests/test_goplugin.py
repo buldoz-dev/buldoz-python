@@ -144,3 +144,66 @@ def test_a_plugin_that_does_not_stop_exits_after_exit_timeout():
     while "still running 0.5s after Shutdown" not in client.stderr_tail():
         assert time.monotonic() < deadline, client.stderr_tail()
         time.sleep(0.01)
+
+
+def _gone(pid: int, within: float) -> bool:
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.mark.parametrize("cert", ["!!!notbase64", "QUJD"], ids=["not-base64", "not-der"])
+def test_invalid_server_certificate_kills_the_plugin(tmp_path, cert):
+    pid_file = tmp_path / "pid"
+    script = (f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); "
+              f"print('1|6|unix|/tmp/nonexistent.sock|grpc|{cert}', flush=True); time.sleep(60)")
+    with pytest.raises(PluginError, match="invalid server certificate"):
+        launch([sys.executable, "-c", script], auto_mtls=True, timeout=10)
+    assert _gone(int(pid_file.read_text()), 5)
+
+
+def test_sigint_does_not_stop_the_plugin():
+    """Ctrl-C in a terraform/tofu terminal reaches the plugin too; the client
+    decides when it stops."""
+    import signal
+
+    client = launch(PLUGIN, timeout=20)
+    try:
+        os.kill(client.process.pid, signal.SIGINT)
+        time.sleep(0.5)
+        assert client.process.poll() is None and client.health()
+    finally:
+        client.shutdown()
+
+
+def test_messages_over_4_mib_are_received():
+    from grpc_health.v1 import health_pb2, health_pb2_grpc
+
+    client = launch(PLUGIN, timeout=20)
+    try:
+        with pytest.raises(grpc.RpcError) as info:
+            health_pb2_grpc.HealthStub(client.channel).Check(
+                health_pb2.HealthCheckRequest(service="x" * 5_000_000), timeout=20)
+        assert info.value.code() == grpc.StatusCode.NOT_FOUND  # read and answered, not RESOURCE_EXHAUSTED
+    finally:
+        client.shutdown()
+
+
+def test_plugin_stops_when_its_client_dies():
+    launcher = (
+        "import sys, time; from buldoz_provider.goplugin import launch; "
+        f"c = launch({PLUGIN!r}, timeout=20); print(c.process.pid, flush=True); time.sleep(60)"
+    )
+    parent = subprocess.Popen([sys.executable, "-c", launcher], stdout=subprocess.PIPE, text=True)
+    try:
+        plugin_pid = int(parent.stdout.readline())
+        parent.kill()
+        parent.wait()
+        assert _gone(plugin_pid, 10)
+    finally:
+        parent.kill()
