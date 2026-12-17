@@ -31,6 +31,7 @@ _EXPORTS = {
     "moved_out": ("api", "moved_out"),
     "Stack": ("options", "Stack"),
     "lookup": ("api", "lookup"),
+    "data_source": ("api", "data_source"),
     "inventory": ("api", "inventory"),
     "Resource": ("resource", "Resource"),
     "Provider": ("resource", "Provider"),

@@ -51,6 +51,13 @@ class _InProcessChannel:
                 return {"value": entry["value"], "lock_key": key}
         raise runtime.RpcError("LockMiss", f"{kind} {params.get('args')} is not in the lock file", params.get("origin"))
 
+    def _data(self, params: dict[str, Any]) -> dict[str, Any]:
+        kind = f"data:{params['name']}"
+        for key, entry in sorted(self.lock.get("entries", {}).items()):
+            if entry.get("kind") == kind and entry.get("args") == params.get("args", {}):
+                return {"value": entry["value"], "lock_key": key}
+        raise runtime.RpcError("LockMiss", f"{kind} {params.get('args')} is not in the lock file", params.get("origin"))
+
     def _secret(self, params: dict[str, Any]) -> dict[str, Any]:
         return {"handle": {"$t": "secret", "ref": params["ref"]}}
 

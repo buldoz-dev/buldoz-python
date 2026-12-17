@@ -116,3 +116,52 @@ def test_import_cost_budget():
     out = subprocess.run([sys.executable, "-P", "-s", "-c", code], capture_output=True, text=True, check=True).stdout
     assert out.split()[1] == "False"
     assert best < 60, f"import took {best:.1f} ms"
+
+
+# --------------------------------------------------------------------------- @data_source (06 § User data sources)
+
+DATA_MODULE = '''import buldoz
+
+
+@buldoz.data_source
+def office_cidrs(site):
+    raise AssertionError("runs in the engine's worker, never in synth")
+'''
+
+
+def test_data_source_sends_the_data_rpc_and_marks_the_function(tmp_path):
+    import json
+
+    from buldoz import testing
+    from buldoz.api import DATA_SOURCE_MARK
+
+    (tmp_path / "mydata.py").write_text(DATA_MODULE)
+    (tmp_path / "main.py").write_text("import buldoz\nfrom mydata import office_cidrs\n"
+                                      "buldoz.export('cidrs', office_cidrs(site='paris'))\n")
+    (tmp_path / "buldoz.lock").write_text(json.dumps({"lock_version": 1, "entries": {"sha256:k": {
+        "kind": "data:mydata:office_cidrs", "args": {"site": "paris"}, "value": ["198.51.100.0/24"]}}}))
+    ir = testing.synth(tmp_path / "main.py", lock=tmp_path / "buldoz.lock")
+    assert ir["outputs"]["cidrs"] == ["198.51.100.0/24"]
+    import mydata  # imported by the program from tmp_path; the worker runs __wrapped__
+
+    assert getattr(mydata.office_cidrs, DATA_SOURCE_MARK) is True
+    assert getattr(mydata.office_cidrs.__wrapped__, DATA_SOURCE_MARK) is True
+    sys.modules.pop("mydata", None)
+
+
+def test_data_source_takes_keyword_arguments_and_lives_at_top_level():
+    import buldoz
+
+    def unused():  # pragma: no cover - nested: refused
+        return None
+
+    with pytest.raises(BuldozError, match="top level"):
+        buldoz.data_source(unused)
+
+    def top(site):  # qualname == name: accepted
+        return site
+
+    top.__qualname__ = "top"
+    wrapped = buldoz.data_source(top)
+    with pytest.raises(BuldozError, match="by keyword"):
+        wrapped("paris")
