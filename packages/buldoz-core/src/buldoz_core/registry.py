@@ -25,13 +25,10 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from functools import cache
-from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator
-
+from . import schema
 from .diagnostics import Diagnostic, ValidationFailed
 from .hashing import digest, digest_bytes
 from .jcs import canonicalize
@@ -60,16 +57,13 @@ class RegistryError(ValidationFailed):
         return cls([Diagnostic(code, message, path)])
 
 
-@cache
 def registry_entry_schema() -> dict[str, Any]:
     """Packaged copy of docs/specs/m0/registry-entry.schema.json (kept identical by a test)."""
-    text = resources.files("buldoz_core").joinpath("schemas/registry-entry.schema.json").read_text("utf-8")
-    return json.loads(text)
+    return schema.packaged_schema("registry-entry.schema.json")
 
 
-@cache
-def _entry_validator() -> Draft202012Validator:
-    return Draft202012Validator(registry_entry_schema())
+def _entry_validator() -> schema.Validator:
+    return schema.validator("registry-entry")
 
 
 def _hex(entry_hash: str) -> str:

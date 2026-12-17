@@ -35,18 +35,18 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 from collections.abc import Iterator
-from functools import cache
-from importlib import resources
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import ValidationError, best_match
-
+from .. import schema
 from ..diagnostics import Diagnostic, ValidationFailed
 from ..hashing import digest
 from ..jcs import MAX_SAFE_INTEGER
+
+if TYPE_CHECKING:
+    from jsonschema.exceptions import ValidationError
 
 __all__ = [
     "SUPPORTED_IR_VERSION",
@@ -70,17 +70,10 @@ _STORE_REF = re.compile(r"^(ssm|secretsmanager):(?:([a-z][a-z0-9_.-]{0,63})@)?")
 Path = tuple[str | int, ...]
 
 
-@cache
 def ir_schema() -> dict[str, Any]:
     """The IR JSON Schema shipped with the package (a copy of
     docs/specs/m0/ir.schema.json, kept identical by a test)."""
-    text = resources.files("buldoz_core").joinpath("schemas/ir.schema.json").read_text("utf-8")
-    return json.loads(text)
-
-
-@cache
-def _validator() -> Draft202012Validator:
-    return Draft202012Validator(ir_schema())
+    return schema.packaged_schema("ir.schema.json")
 
 
 def check_ir(doc: Any) -> None:
@@ -110,9 +103,8 @@ def validate_ir(doc: Any) -> list[Diagnostic]:
     if version_diags:
         return version_diags
 
-    diags = list(_mangled_tokens(work))
-    diags.extend(_unsafe_integers(work))
-    shape = _shape(work)
+    diags, plain = _values(work)
+    shape = _shape(work, plain)
     diags.extend(shape)
     if not shape:  # graph rules assume a well-formed document
         diags.extend(_graph(work))
@@ -178,9 +170,13 @@ def _strip_unknown(instance: Any, schema: dict[str, Any], root: dict[str, Any]) 
 # --------------------------------------------------------------------------- shape
 
 
-def _shape(doc: dict[str, Any]) -> list[Diagnostic]:
+def _shape(doc: dict[str, Any], plain: bool) -> list[Diagnostic]:
+    """Schema errors. ``plain``: ``doc`` holds only JSON values (see ``_values``),
+    which ``jsonschema-rs`` may decide on; otherwise ``jsonschema`` decides."""
+    validator = schema.validator("ir")
+    errors = validator.iter_errors(doc) if plain else validator.python_errors(doc)
     diags = []
-    for error in _validator().iter_errors(doc):
+    for error in errors:
         detail = _most_relevant(error)
         diags.append(Diagnostic("ir.schema", detail.message, tuple(detail.absolute_path)))
     return diags
@@ -189,8 +185,66 @@ def _shape(doc: dict[str, Any]) -> list[Diagnostic]:
 def _most_relevant(error: ValidationError) -> ValidationError:
     # oneOf/anyOf failures carry the useful message in their context.
     if error.context:
+        from jsonschema.exceptions import best_match
+
         return best_match(error.context) or error
     return error
+
+
+# --------------------------------------------------------------------------- values
+
+
+def _values(doc: dict[str, Any]) -> tuple[list[Diagnostic], bool]:
+    """Mangled tokens and unsafe integers, and whether ``doc`` is plain JSON.
+
+    The per-value walks that locate the culprits run only when a cheap check
+    says there is one: one ``json.dumps`` of the document (no token can hide
+    in it: sentinels, ``bdz:``, digits and hex digits are never escaped, and
+    ``bdz:`` can only occur inside a string) and one type walk without paths.
+    Documents that are not plain JSON (or cyclic) take the walks directly."""
+    try:
+        text = json.dumps(doc, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        return list(_mangled_tokens(doc)) + list(_unsafe_integers(doc)), False
+    plain, unsafe = _plain_json(doc)
+    if not plain:
+        return list(_mangled_tokens(doc)) + list(_unsafe_integers(doc)), False
+    diags = []
+    if any(s in text for s in TOKEN_SENTINELS) or TOKEN_BARE.search(text):
+        diags.extend(_mangled_tokens(doc))
+    if unsafe:
+        diags.extend(_unsafe_integers(doc))
+    return diags, True
+
+
+def _plain_json(doc: Any) -> tuple[bool, bool]:
+    """``(plain, unsafe)``: every value is a dict with str keys, list, str, int,
+    finite float, bool or None (exact types: what ``json.loads`` returns);
+    some int is beyond +-(2**53 - 1). ``doc`` must be acyclic."""
+    unsafe = False
+    stack = [doc]
+    pop, extend = stack.pop, stack.extend
+    while stack:
+        value = pop()
+        kind = type(value)
+        if kind is str or kind is bool or value is None:
+            continue
+        if kind is dict:
+            for key in value:
+                if type(key) is not str:
+                    return False, unsafe
+            extend(value.values())
+        elif kind is list:
+            extend(value)
+        elif kind is int:
+            if not -MAX_SAFE_INTEGER <= value <= MAX_SAFE_INTEGER:
+                unsafe = True
+        elif kind is float:
+            if not math.isfinite(value):
+                return False, unsafe
+        else:
+            return False, unsafe
+    return True, unsafe
 
 
 # --------------------------------------------------------------------------- tokens
