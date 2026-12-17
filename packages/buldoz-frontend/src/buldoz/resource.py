@@ -17,7 +17,7 @@ from typing import Any
 from ._program import BuldozError, arm, program
 from .options import Alias, CustomTimeouts, ResourceOptions
 from .origin import node_origin
-from .output import Output, is_sensitive, to_ir
+from .output import Marks, Output, to_ir
 
 __all__ = ["Provider", "Resource", "address_segment"]
 
@@ -205,6 +205,42 @@ class _TypeInfo:
             path.append(name)
         return path
 
+    def mark_path(self, path: tuple | list) -> list[Any]:
+        """A sensitive part's ``to_ir`` path (registry top-level name, then the
+        program's keys) as a ``sensitive_paths`` entry: snake keys mapped to
+        registry names, cut where the schema stops describing it (the engine
+        accepts any rest below a free-form object, and nothing below an
+        undeclared key), so the mark covers at least the part."""
+        out: list[Any] = [path[0]]
+        schema = self.resolve(self.schema.get("properties", {}).get(path[0], {}))
+        for part in path[1:]:
+            if isinstance(part, int):
+                items = schema.get("items")
+                if items is None:
+                    if _free_form(schema):
+                        out.append(part)
+                        schema = {}
+                        continue
+                    break
+                out.append(part)
+                schema = self.resolve(items)
+                continue
+            declared = schema.get("properties")
+            if declared is None:
+                if _free_form(schema):
+                    out.append(part)
+                    schema = {}
+                    continue
+                break
+            name = self.child_name(out, part)
+            if name is None and part in declared:
+                name = part
+            if name is None or name not in declared:
+                break
+            out.append(name)
+            schema = self.resolve(declared[name])
+        return out
+
     def schema_at(self, path: list[Any]) -> dict[str, Any]:
         schema = self.resolve(self.schema)
         for part in path:
@@ -213,6 +249,14 @@ class _TypeInfo:
             else:
                 schema = self.resolve(schema.get("properties", {}).get(part, {}))
         return schema
+
+
+def _free_form(schema: Any) -> bool:
+    """Same rule as the engine's sensitive/lifecycle path check (resolve.py)."""
+    if not isinstance(schema, Mapping):
+        return True
+    kind = schema.get("type")
+    return kind in (None, "object", "array") or (isinstance(kind, list) and ("object" in kind or "array" in kind))
 
 
 def _suggest(word: str, candidates: list[str]) -> str:
@@ -364,17 +408,22 @@ class Resource:
             if name == info.tag_property:
                 tags = value
                 continue
-            if is_sensitive(value):
-                sensitive_paths.append([name])
-            properties[name] = _convert(info, to_ir(value, (name,)), [name], origin)
+            marks: Marks = []
+            properties[name] = _convert(info, to_ir(value, (name,), marks), [name], origin)
+            sensitive_paths += [info.mark_path(path) for path, _ in marks]
 
         if info.tag_property:
-            merged = _merge_tags(provider.default_tags, tags, origin)
+            tag_marks: Marks = []
+            merged = _merge_tags(provider.default_tags, tags, origin, tag_marks)
             if merged:
-                properties[info.tag_property] = (
-                    [{"Key": k, "Value": v} for k, v in sorted(merged.items())]
-                    if info.tag_format == "list_kv" else dict(sorted(merged.items()))
-                )
+                keys = sorted(merged)
+                if info.tag_format == "list_kv":
+                    properties[info.tag_property] = [{"Key": k, "Value": merged[k]} for k in keys]
+                    tag_paths = [[info.tag_property, keys.index(p[1]), "Value"] for p, _ in tag_marks]
+                else:
+                    properties[info.tag_property] = {k: merged[k] for k in keys}
+                    tag_paths = [[info.tag_property, p[1]] for p, _ in tag_marks]
+                sensitive_paths += [info.mark_path(p) for p in tag_paths]
         elif tags is not None:
             raise BuldozError(f"{info.type_name} has no tags", origin)
 
@@ -408,7 +457,7 @@ class Resource:
         for snake in opts.additional_secret_outputs:
             sensitive_paths.append(info.snake_path(snake, origin))
         if sensitive_paths:
-            node["sensitive_paths"] = sorted(sensitive_paths, key=str)
+            node["sensitive_paths"] = _minimal_paths(sensitive_paths)
         if sinks:
             node["sinks"] = {".".join(map(str, info.snake_path(k, origin))): uri for k, uri in sorted(sinks.items())}
         self._node = node
@@ -491,7 +540,17 @@ def _prefix_of(parent: Any) -> str:
     return prefix or ""
 
 
-def _merge_tags(defaults: Mapping[str, Any], given: Any, origin: Any) -> dict[str, Any]:
+def _minimal_paths(paths: list[list[Any]]) -> list[list[Any]]:
+    """Sorted, without duplicates and without paths below another one."""
+    unique = sorted({tuple(p) for p in paths}, key=lambda p: (len(p), str(p)))
+    kept: list[tuple] = []
+    for path in unique:
+        if not any(path[:len(k)] == k for k in kept):
+            kept.append(path)
+    return sorted((list(p) for p in kept), key=str)
+
+
+def _merge_tags(defaults: Mapping[str, Any], given: Any, origin: Any, marks: Marks | None = None) -> dict[str, Any]:
     tags: dict[str, Any] = dict(defaults or {})
     if isinstance(given, Mapping):
         tags.update(given)
@@ -510,7 +569,7 @@ def _merge_tags(defaults: Mapping[str, Any], given: Any, origin: Any) -> dict[st
             raise BuldozError(
                 f"tag key {k!r}: buldoz: / buldoz- tags are ownership markers managed by the engine (03)", origin
             )
-    return {k: to_ir(v, ("Tags", k)) for k, v in tags.items()}
+    return {k: to_ir(v, ("Tags", k), marks) for k, v in tags.items()}
 
 
 def _lifecycle(info: _TypeInfo, opts: ResourceOptions, origin: Any) -> dict[str, Any]:
@@ -524,7 +583,12 @@ def _lifecycle(info: _TypeInfo, opts: ResourceOptions, origin: Any) -> dict[str,
     if opts.replace_on_changes:
         out["replace_on_paths"] = [info.snake_path(p, origin) for p in opts.replace_on_changes]
     if opts.replacement_trigger is not None:
-        out["replace_on"] = [to_ir(opts.replacement_trigger, ("lifecycle", "replace_on"))]
+        marks: Marks = []
+        out["replace_on"] = [to_ir(opts.replacement_trigger, ("lifecycle", "replace_on"), marks)]
+        if any(literal for _, literal in marks):
+            # lifecycle values have no sensitive_paths: the plaintext would sit unmarked in the IR (15)
+            raise BuldozError("replacement_trigger holds a sensitive value: use a secret_ref(...), a resource "
+                              "attribute, or nonsensitive(...) of a digest of it", origin)
     if opts.delete_before_replace:
         out["create_before_destroy"] = False
     if opts.depends_on:

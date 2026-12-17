@@ -9,7 +9,7 @@ from typing import Any
 
 from ._program import BuldozError, arm, program
 from .origin import node_origin
-from .output import Output, to_ir
+from .output import to_ir
 
 __all__ = ["DATA_SOURCE_MARK", "data_source", "export", "inventory", "lookup", "moved_out"]
 
@@ -25,11 +25,12 @@ def export(name: str, value: Any) -> None:
     if name in state.exports:
         first = state.export_origins[name]
         raise BuldozError(f"export {name!r} is declared twice (first at {first['file']}:{first['line']})", origin)
-    ir = to_ir(value, ("outputs", name))
-    if isinstance(value, Output) and value._sensitive and not _has_tag(ir):
-        # 15/16: an export is stored as a definition; a sensitive literal would
-        # be stored (and shown) in clear — export a secret ref instead.
-        raise BuldozError(f"export {name!r} is a sensitive literal: export a secret_ref(...) or the resource "
+    marks: list = []
+    ir = to_ir(value, ("outputs", name), marks)
+    if any(literal for _, literal in marks):
+        # 15/16: an export is stored as a definition; a sensitive literal (or a
+        # value built from one) would be stored (and shown) in clear.
+        raise BuldozError(f"export {name!r} holds a sensitive literal: export a secret_ref(...) or the resource "
                           "attribute instead", origin)
     state.exports[name] = ir
     state.export_origins[name] = origin
