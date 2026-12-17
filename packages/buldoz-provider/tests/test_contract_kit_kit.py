@@ -1,0 +1,89 @@
+"""The contract kit's own driving of a provider: polls wait between them, and
+an UPDATE's ``Prior.applied`` is what was sent, not the provider's read-back."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+from buldoz_provider import contract_kit
+from buldoz_provider.contract_kit import Kit, Sample, check_update_and_delete
+from buldoz_provider.extension import from_jv, jv
+from buldoz_provider.gen.buldoz.v1 import extension_pb2 as pb
+
+
+class Stub:
+    """An extension server in memory: CREATE answers Pending ``pending`` times."""
+
+    def __init__(self, pending: int = 0):
+        self.pending, self.requests = pending, []
+        self.objects: dict[str, dict[str, Any]] = {}
+
+    def Describe(self, request):  # noqa: N802
+        return pb.DescribeResponse(ownership_codec=pb.OwnershipCodec(
+            keys=pb.OwnershipCodec.Keys(managed_by="m", stack="s", address="a")))
+
+    def _done(self, ident: str) -> pb.OperationResult:
+        return pb.OperationResult(done=pb.OperationResult.Done(
+            identifier=jv({"Id": ident}), properties=pb.MarkedValue(value=jv(self.objects.get(ident)))))
+
+    def Apply(self, request):  # noqa: N802
+        self.requests.append(request)
+        if request.op == pb.ApplyRequest.CREATE:
+            self.objects["x"] = {**from_jv(request.desired), "Id": "x", "Arn": "arn:x"}  # provider-set parts
+            if self.pending:
+                return pb.OperationResult(pending=pb.OperationResult.Pending(lro_token="t"))
+            return self._done("x")
+        ident = from_jv(request.identifier)["Id"]
+        if request.op == pb.ApplyRequest.UPDATE:
+            self.objects[ident].update(from_jv(request.desired))
+            return self._done(ident)
+        del self.objects[ident]
+        return pb.OperationResult(done=pb.OperationResult.Done(identifier=request.identifier))
+
+    def Poll(self, request):  # noqa: N802
+        self.pending -= 1
+        if self.pending:
+            return pb.OperationResult(pending=pb.OperationResult.Pending(lro_token=request.lro_token))
+        return self._done("x")
+
+    def ObserveBatch(self, request):  # noqa: N802
+        for r in request.requests:
+            [ident] = r.by_ids.identifiers
+            if from_jv(ident)["Id"] in self.objects:
+                yield pb.ObserveBatchResponse(request_id=r.request_id, observation=pb.Observation(
+                    identifier=ident, properties=pb.MarkedValue(value=jv(self.objects[from_jv(ident)["Id"]]))))
+            else:
+                yield pb.ObserveBatchResponse(request_id=r.request_id,
+                                              absent=pb.ObserveBatchResponse.Absent(identifier=ident))
+            yield pb.ObserveBatchResponse(request_id=r.request_id, done=pb.ObserveBatchResponse.Done())
+
+
+def _kit(stub: Stub) -> Kit:
+    driver = SimpleNamespace(backend_id="fake.main", config={}, store_id="kit", samples=lambda: {
+        "tagged": Sample(type="fake:T", desired=lambda suffix: {"Name": f"n-{suffix}"}, update={"Size": 2})})
+    channel = SimpleNamespace(unary_unary=lambda *a, **k: None, unary_stream=lambda *a, **k: None,
+                              stream_unary=lambda *a, **k: None, stream_stream=lambda *a, **k: None)
+    kit = Kit(channel, driver)
+    kit.stub = stub  # the server, in memory
+    return kit
+
+
+def test_settle_waits_between_polls(monkeypatch):
+    slept: list[float] = []
+    monkeypatch.setattr(contract_kit.time, "sleep", slept.append)
+    stub = Stub(pending=10)
+    _, done = _kit(stub).create("tagged", "s", "a")
+    assert from_jv(done.identifier) == {"Id": "x"}
+    # doubling, capped: a real LRO has time to finish
+    assert slept == [0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 10.0, 10.0]
+
+
+def test_update_prior_applied_is_what_was_sent(monkeypatch):
+    monkeypatch.setattr(contract_kit.time, "sleep", lambda _: None)
+    stub = Stub()
+    kit = _kit(stub)
+    check_update_and_delete(kit)
+    [create, update] = [r for r in stub.requests if r.op != pb.ApplyRequest.DELETE]
+    assert from_jv(update.prior.applied) == from_jv(create.desired)  # no provider-set Id / Arn
+    assert from_jv(update.prior.observed)["Arn"] == "arn:x"  # the read-back is the observed state
