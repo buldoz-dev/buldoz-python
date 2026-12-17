@@ -1,11 +1,13 @@
 """Micro-benchmarks of buldoz-core's hot paths (not shipped, not a test).
 
-    uv run python scripts/bench_core.py [--sizes 1000,5000] [--repeat 5]
+    uv run python scripts/bench_core.py [--sizes 1000,5000] [--repeat 5] [--bundle DIR]
 
 The IR is the engine's benchmark program (buldoz bench/program.py: a mix of
 fake:Tagged / fake:Named / fake:Composite, chained, in groups of 100),
 synthesized in-process with ``buldoz.testing.synth`` against the vendored fake
-registry. Prints best-of-``repeat`` milliseconds per call.
+registry. ``--bundle`` (e.g. the buldoz-aws bundle) times ``Bundle.open``, a
+first ``entry()`` of a few types in a fresh process-like state (new Bundle),
+and every entry once. Prints best-of-``repeat`` milliseconds per call.
 """
 
 from __future__ import annotations
@@ -70,6 +72,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--sizes", default="1000,5000")
     parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--bundle", type=Path, help="a registry bundle directory")
+    parser.add_argument("--types", default="aws:AWS::EC2::VPC,aws:AWS::Lambda::Function,aws:AWS::QuickSight::Dashboard")
     args = parser.parse_args()
 
     from buldoz_core import canonicalize
@@ -87,6 +91,26 @@ def main() -> None:
         print(f"N={n} ({len(canonicalize(ir)) // 1024} KiB of JCS)")
         for name, fn in rows.items():
             print(f"  {name:24} {best_ms(fn, args.repeat):9.2f} ms")
+    if args.bundle:
+        bench_bundle(args.bundle, [t for t in args.types.split(",") if t], args.repeat)
+
+
+def bench_bundle(path: Path, types: list[str], repeat: int) -> None:
+    from buldoz_core.registry import Bundle
+
+    bundle = Bundle.open(path)
+    print(f"bundle {bundle.ns}@{bundle.version} ({len(bundle.types())} types)")
+    print(f"  {'Bundle.open':40} {best_ms(lambda: Bundle.open(path), repeat):9.2f} ms")
+    for type_name in (t for t in types if t in bundle):
+        ms = best_ms(lambda t=type_name: Bundle.open(path).entry(t), repeat) - best_ms(lambda: Bundle.open(path), repeat)
+        print(f"  {'entry ' + type_name:40} {ms:9.2f} ms")
+
+    def every_entry() -> None:
+        opened = Bundle.open(path)
+        for type_name in opened.types():
+            opened.entry(type_name)
+
+    print(f"  {'every entry once':40} {best_ms(every_entry, 1):9.2f} ms")
 
 
 if __name__ == "__main__":

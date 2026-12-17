@@ -114,10 +114,11 @@ class Bundle:
             raise RegistryError.one("registry.index_invalid", f"{path}/index.json: {exc}") from None
         if not isinstance(index, dict) or not all(isinstance(v, str) for v in index.values()):
             raise RegistryError.one("registry.index_invalid", "index.json must map type names to entry hashes")
-        if canonicalize(index) != raw_index.rstrip(b"\n"):
+        canonical = raw_index.rstrip(b"\n")
+        if canonicalize(index) != canonical:
             raise RegistryError.one("registry.index_invalid", "index.json is not stored as its JCS bytes")
 
-        root = digest(index)
+        root = digest_bytes(canonical)  # = digest(index): the bytes are its JCS
         if manifest["root"] != root:
             raise RegistryError.one(
                 "registry.root_mismatch", f"manifest root {manifest['root']} != hash of index {root}", ("root",)
@@ -162,14 +163,20 @@ class Bundle:
         try:
             if self.on_read:
                 self.on_read(file)
-            entry = json.loads(file.read_bytes())
+            raw = file.read_bytes()
         except FileNotFoundError:
             raise RegistryError.one("registry.entry_missing", f"{file} is missing") from None
-        actual = digest(entry)
-        if actual != expected:
-            raise RegistryError.one(
-                "registry.entry_hash_mismatch", f"{type_name}: entry hash {actual} != index {expected}"
-            )
+        entry = json.loads(raw)
+        # Entries are stored as their JCS bytes, so hashing the bytes is
+        # enough: equal to the index hash, they are the bytes that were hashed
+        # into it (content addressing). An entry stored otherwise (pretty-
+        # printed, trailing newline) is still checked by the hash of its value.
+        if digest_bytes(raw) != expected:
+            actual = digest(entry)
+            if actual != expected:
+                raise RegistryError.one(
+                    "registry.entry_hash_mismatch", f"{type_name}: entry hash {actual} != index {expected}"
+                )
         errors = sorted(_entry_validator().iter_errors(entry), key=lambda e: list(e.absolute_path))
         if errors:
             raise RegistryError(
@@ -190,7 +197,7 @@ class Bundle:
             self.on_read(file)
         data = file.read_bytes()
         value = json.loads(data)
-        if expected is not None and expected not in (digest_bytes(data), digest(value)):
+        if expected is not None and expected != digest_bytes(data) and expected != digest(value):
             raise RegistryError.one("registry.file_hash_mismatch", f"{relpath} does not match manifest.files")
         return value
 
@@ -221,12 +228,14 @@ def write_bundle(
         type_name = entry["type"]
         if type_name in index:
             raise RegistryError.one("registry.index_invalid", f"type {type_name!r} given twice")
-        entry_hash = digest(entry)
+        data = canonicalize(entry)
+        entry_hash = digest_bytes(data)
         index[type_name] = entry_hash
-        (out / "types" / f"{_hex(entry_hash)}.json").write_bytes(canonicalize(entry))
+        (out / "types" / f"{_hex(entry_hash)}.json").write_bytes(data)
     index = dict(sorted(index.items()))
-    (out / "index.json").write_bytes(canonicalize(index))
-    root = digest(index)
+    data = canonicalize(index)
+    (out / "index.json").write_bytes(data)
+    root = digest_bytes(data)
 
     files: dict[str, str] = {}
     side = {

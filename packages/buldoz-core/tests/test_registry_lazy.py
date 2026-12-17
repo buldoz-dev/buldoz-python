@@ -34,3 +34,26 @@ def test_side_files_checked_against_manifest():
     bundle = Bundle.open(FAKE)
     vectors = bundle.side_file("normalizers/vectors.json")
     assert "normalizers" in vectors
+
+
+def test_entry_bytes_hash_or_value_hash(tmp_path):
+    """Entries are checked by the hash of their bytes (they are stored as JCS);
+    one stored otherwise is checked by the hash of its value, as before; a
+    changed value is refused either way."""
+    import pytest
+
+    from buldoz_core.registry import RegistryError
+
+    template = _template()
+    write_bundle(tmp_path, ns="fake", version="1", entries=[template])
+    bundle = Bundle.open(tmp_path)
+    file = tmp_path / "types" / (bundle.index[template["type"]].split(":", 1)[1] + ".json")
+    assert bundle.entry(template["type"]) == template
+
+    file.write_text(json.dumps(template, indent=2) + "\n")  # same value, other bytes
+    assert Bundle.open(tmp_path).entry(template["type"]) == template
+
+    file.write_text(json.dumps({**template, "doc": "changed"}))
+    with pytest.raises(RegistryError) as excinfo:
+        Bundle.open(tmp_path).entry(template["type"])
+    assert [d.code for d in excinfo.value.diagnostics] == ["registry.entry_hash_mismatch"]
