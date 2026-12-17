@@ -1,14 +1,12 @@
 """IR-01 … IR-12 (07-conformance.md § A), data-driven from fixtures/ir."""
 
 import copy
-import json
-import re
 
 import jsonpatch
 import pytest
 
 import adapter
-from conftest import FIXTURES, SPECS, load_json
+from conftest import FIXTURES, load_json
 
 CASES = load_json(FIXTURES / "ir" / "cases.json")["cases"]
 BASES = {p.stem: load_json(p) for p in (FIXTURES / "ir" / "base").glob("*.json")}
@@ -22,12 +20,10 @@ def test_ir_case(case):
     assert codes == case["expect"], diagnostics
 
 
-def test_ir01_doc_example_is_the_fixture_and_valid():
-    """IR-01: every example in 01-ir.md validates (base/example.json is that example)."""
-    md = (SPECS / "01-ir.md").read_text("utf-8")
-    example = json.loads(re.search(r"## Example\n\n```json\n(.*?)```", md, re.DOTALL).group(1))
-    assert example == BASES["example"]
-    assert adapter.validate_ir(example) == []
+def test_ir01_doc_example_is_valid():
+    """IR-01: every example in 01-ir.md validates. base/example.json is that
+    example (the engine's suite checks they are the same)."""
+    assert adapter.validate_ir(BASES["example"]) == []
 
 
 def test_not_an_object():

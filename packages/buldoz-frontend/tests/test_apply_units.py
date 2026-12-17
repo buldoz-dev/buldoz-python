@@ -11,7 +11,7 @@ import pytest
 from buldoz.resource import autoname_value
 from buldoz.testing import synth
 
-BUNDLE = Path(__file__).resolve().parents[3] / "docs" / "specs" / "m0" / "fake-registry"
+BUNDLE = Path(__file__).resolve().parents[3] / "vendor" / "buldoz" / "docs" / "specs" / "m0" / "fake-registry"
 CONFIG = {"fake:region": "eu-west-3", "fake:account": "000000000001"}
 LOWER = {"case": "lower", "charset": "[a-z0-9-]", "max_len": 63, "suffix_len": 7}
 

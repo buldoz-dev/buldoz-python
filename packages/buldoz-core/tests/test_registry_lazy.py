@@ -8,7 +8,7 @@ from pathlib import Path
 
 from buldoz_core.registry import Bundle, write_bundle
 
-FAKE = Path(__file__).resolve().parents[3] / "docs" / "specs" / "m0" / "fake-registry"
+FAKE = Path(__file__).resolve().parents[3] / "vendor" / "buldoz" / "docs" / "specs" / "m0" / "fake-registry"
 
 
 def _template() -> dict:

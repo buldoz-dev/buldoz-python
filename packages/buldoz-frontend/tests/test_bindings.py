@@ -84,7 +84,7 @@ def test_service_modules_are_built_on_first_access(tmp_path, bundle):
 
 
 def test_stubs_compile_for_keyword_services_and_odd_descriptions(tmp_path, bundle):
-    from buldoz_engine.stubs import write_stubs
+    from buldoz.stubs import write_stubs
 
     written = write_stubs({"aws": str(bundle)}, tmp_path / "typings")
     names = sorted(p.name for p in written)
@@ -95,3 +95,16 @@ def test_stubs_compile_for_keyword_services_and_odd_descriptions(tmp_path, bundl
     assert "key_: Any = ..." in lam and "lambda_: Any = ..." in lam
     assert "from . import lambda_ as lambda_" in (tmp_path / "typings" / "buldoz" / "providers" / "aws"
                                                   / "__init__.pyi").read_text()
+
+
+def test_stubs_module_runs_as_the_engine_calls_it(tmp_path, bundle):
+    """``bdz sdk stubs`` runs ``python -m buldoz.stubs`` in the project's interpreter."""
+    import json
+    import subprocess
+    import sys
+
+    out = tmp_path / "typings"
+    proc = subprocess.run([sys.executable, "-m", "buldoz.stubs", "--out", str(out), f"aws={bundle}"],
+                          capture_output=True, text=True, check=True)
+    written = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert sorted(written) == sorted(str(p) for p in out.rglob("*.pyi")) and len(written) == 4

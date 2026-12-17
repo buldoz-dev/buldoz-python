@@ -7,11 +7,21 @@ defaults to ``typings/`` (pyright's default stub path). Module and class
 names follow ``buldoz_core.naming.binding`` (``lambda_``). Argument names are
 the registry's snake names (the entry's ``names``); every top-level
 property is also an ``Output`` attribute.
+
+The engine runs it in the project's interpreter, as it runs synth (06):
+
+    python -m buldoz.stubs --out <dir> <ns>=<bundle dir> ...
+
+and reads the files written from the last line of stdout (a JSON list).
+Codegen only: nothing here is imported by programs or by synth.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import keyword
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -70,3 +80,23 @@ def write_stubs(registries: Mapping[str, str], out: Path) -> list[Path]:
         file.write_text("".join(top), "utf-8")
         written.append(file)
     return written
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m buldoz.stubs", description="write .pyi stubs (12 § B2)")
+    parser.add_argument("--out", required=True, type=Path, help="stub root (e.g. typings/)")
+    parser.add_argument("registries", nargs="*", metavar="NS=BUNDLE", help="registry namespace and bundle dir")
+    args = parser.parse_args(argv)
+    registries = {}
+    for item in args.registries:
+        ns, sep, path = item.partition("=")
+        if not sep or not ns or not path:
+            parser.error(f"expected NS=BUNDLE, got {item!r}")
+        registries[ns] = path
+    written = write_stubs(registries, args.out)
+    print(json.dumps([str(p) for p in written]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

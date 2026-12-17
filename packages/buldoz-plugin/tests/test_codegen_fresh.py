@@ -31,4 +31,6 @@ def test_generated_stubs_are_fresh(tmp_path):
 def test_exactly_one_extension_proto_in_the_repo():
     repo = PACKAGE.parents[1]
     copies = [p for p in repo.rglob("extension.proto") if ".venv" not in p.parts and "node_modules" not in p.parts]
-    assert [p.relative_to(repo).as_posix() for p in copies] == ["docs/specs/m0/proto/buldoz/v1/extension.proto"]
+    # the engine's spec file, vendored (vendor/SOURCES.json)
+    assert [p.relative_to(repo).as_posix() for p in copies] == [
+        "vendor/buldoz/docs/specs/m0/proto/buldoz/v1/extension.proto"]
