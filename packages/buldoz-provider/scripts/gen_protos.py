@@ -1,6 +1,6 @@
-"""Regenerate the committed gRPC stubs of buldoz-plugin.
+"""Regenerate the committed gRPC stubs of buldoz-provider.
 
-    uv run python packages/buldoz-plugin/scripts/gen_protos.py
+    uv run python packages/buldoz-provider/scripts/gen_protos.py
 
 Sources: the protos of buldoz's docs/specs/m0/proto, where they are
 canonical, copied to vendor/buldoz/docs/specs/m0/proto by
@@ -10,9 +10,9 @@ scripts/sync_contracts.py (which runs this script):
 - goplugin/*.proto              (go-plugin, MPL-2.0, vendored there)
 - buldoz/v1/extension.proto     (Apache-2.0)
 
-Output: packages/buldoz-plugin/src/buldoz_plugin/gen/ (``*_pb2.py``,
+Output: packages/buldoz-provider/src/buldoz_provider/gen/ (``*_pb2.py``,
 ``*_pb2_grpc.py``, ``*_pb2.pyi``), with imports rewritten to absolute
-``buldoz_plugin.gen.*`` imports. A test regenerates into a temp dir and
+``buldoz_provider.gen.*`` imports. A test regenerates into a temp dir and
 compares byte for byte, so committed stubs cannot drift from their protos
 or from the pinned grpcio-tools.
 """
@@ -27,7 +27,7 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1]
 REPO = PACKAGE.parents[1]
-OUT = PACKAGE / "src" / "buldoz_plugin" / "gen"
+OUT = PACKAGE / "src" / "buldoz_provider" / "gen"
 PROTO = REPO / "vendor" / "buldoz" / "docs" / "specs" / "m0" / "proto"
 
 # staging path (import path inside protoc) -> source file
@@ -44,10 +44,10 @@ SOURCES: dict[str, Path] = {
 
 # top-level python packages produced by protoc -> where they live in the wheel
 _REWRITES = {
-    "tfplugin5": "buldoz_plugin.gen.tfplugin5",
-    "tfplugin6": "buldoz_plugin.gen.tfplugin6",
-    "goplugin": "buldoz_plugin.gen.goplugin",
-    "buldoz.v1": "buldoz_plugin.gen.buldoz.v1",
+    "tfplugin5": "buldoz_provider.gen.tfplugin5",
+    "tfplugin6": "buldoz_provider.gen.tfplugin6",
+    "goplugin": "buldoz_provider.gen.goplugin",
+    "buldoz.v1": "buldoz_provider.gen.buldoz.v1",
 }
 
 

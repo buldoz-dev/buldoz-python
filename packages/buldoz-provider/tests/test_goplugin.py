@@ -10,8 +10,8 @@ import grpc
 import pytest
 from cryptography import x509
 
-from buldoz_plugin.gen.tfplugin6 import tfplugin6_pb2, tfplugin6_pb2_grpc
-from buldoz_plugin.goplugin import (
+from buldoz_provider.gen.tfplugin6 import tfplugin6_pb2, tfplugin6_pb2_grpc
+from buldoz_provider.goplugin import (
     MAGIC_COOKIE_KEY,
     MAGIC_COOKIE_VALUE,
     NOT_A_PLUGIN,
@@ -68,7 +68,7 @@ def test_mtls_rejects_a_client_without_the_announced_certificate():
 def test_server_certificate_field_is_raw_base64_der():
     """go-plugin sends base64.RawStdEncoding(DER) (no padding, no newlines)."""
     cert_pem, _ = generate_cert()
-    from buldoz_plugin.goplugin import _pem_from_raw_b64_der, _raw_b64_der
+    from buldoz_provider.goplugin import _pem_from_raw_b64_der, _raw_b64_der
 
     field = _raw_b64_der(cert_pem)
     assert "=" not in field and "\n" not in field

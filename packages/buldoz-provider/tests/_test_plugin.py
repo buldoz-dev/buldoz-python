@@ -5,8 +5,8 @@ argv[1] (optional): "6" (default) or a comma-separated list of versions it speak
 
 import sys
 
-from buldoz_plugin.gen.tfplugin6 import tfplugin6_pb2, tfplugin6_pb2_grpc
-from buldoz_plugin.goplugin import serve
+from buldoz_provider.gen.tfplugin6 import tfplugin6_pb2, tfplugin6_pb2_grpc
+from buldoz_provider.goplugin import serve
 
 
 class Provider(tfplugin6_pb2_grpc.ProviderServicer):

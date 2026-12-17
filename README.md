@@ -2,15 +2,15 @@
 
 The Python packages of [Buldoz](https://github.com/buldoz-dev/buldoz), the
 infrastructure-as-code engine: the front-end SDK programs are written with,
-the Python implementation of the engine's contracts, and the provider wire
-protocol. License: Apache-2.0 (the vendored OpenTofu and go-plugin protos are
-MPL-2.0, see their NOTICE files).
+the Python implementation of the engine's contracts, and the provider SDK.
+License: Apache-2.0 (the copied OpenTofu and go-plugin protos, and the stubs
+generated from them, are MPL-2.0, see their NOTICE files).
 
 | Path | Package | What |
 |---|---|---|
 | `packages/buldoz-frontend` | `buldoz` | the user-facing front-end (12) and the synth runtime it runs in (06); `python -m buldoz.stubs` writes the `.pyi` stubs of `bdz sdk stubs` |
 | `packages/buldoz-core` | `buldoz-core` | canonical JSON (RFC 8785), hashing, IR model and validation, naming, registry bundles |
-| `packages/buldoz-plugin` | `buldoz-plugin` | go-plugin client/server, tfplugin5/6 + `buldoz.v1` extension stubs, provider installer, contract kit |
+| `packages/buldoz-provider` | `buldoz-provider` | the provider SDK: go-plugin client/server, tfplugin5/6 + `buldoz.v1` extension stubs, registry-driven `Extension` and plain tfplugin6 surfaces over a cloud operation API, provider installer, contract kit |
 | `conformance/` | | the engine suite's contract tests for buldoz-core (JCS, IR, registry bundles) |
 | `vendor/` | | byte-for-byte copies of the engine's contracts: protos, fake registry, test vectors (`SOURCES.json`) |
 

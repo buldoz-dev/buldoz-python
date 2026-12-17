@@ -27,7 +27,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 SOURCES = REPO / "vendor" / "SOURCES.json"
 REV = REPO / "CONTRACTS_REV"
-GEN_PROTOS = REPO / "packages" / "buldoz-plugin" / "scripts" / "gen_protos.py"
+GEN_PROTOS = REPO / "packages" / "buldoz-provider" / "scripts" / "gen_protos.py"
 
 
 def _git(checkout: Path, *args: str) -> str:

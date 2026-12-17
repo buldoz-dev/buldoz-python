@@ -5,7 +5,7 @@ import importlib.util
 from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1]
-COMMITTED = PACKAGE / "src" / "buldoz_plugin" / "gen"
+COMMITTED = PACKAGE / "src" / "buldoz_provider" / "gen"
 
 
 def _load_generator():
@@ -23,7 +23,7 @@ def test_generated_stubs_are_fresh(tmp_path):
     committed = sorted(
         p.relative_to(COMMITTED) for p in COMMITTED.rglob("*") if p.is_file() and "__pycache__" not in p.parts
     )
-    assert fresh == committed, "run: uv run python packages/buldoz-plugin/scripts/gen_protos.py"
+    assert fresh == committed, "run: uv run python packages/buldoz-provider/scripts/gen_protos.py"
     stale = [str(p) for p in fresh if not filecmp.cmp(out / p, COMMITTED / p, shallow=False)]
     assert stale == [], f"stale stubs {stale}; run scripts/gen_protos.py"
 

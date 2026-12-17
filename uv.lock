@@ -11,7 +11,7 @@ resolution-markers = [
 members = [
     "buldoz",
     "buldoz-core",
-    "buldoz-plugin",
+    "buldoz-provider",
     "buldoz-python-workspace",
 ]
 
@@ -51,9 +51,9 @@ requires-dist = [
 ]
 
 [[package]]
-name = "buldoz-plugin"
+name = "buldoz-provider"
 version = "0.1.0"
-source = { editable = "packages/buldoz-plugin" }
+source = { editable = "packages/buldoz-provider" }
 dependencies = [
     { name = "cryptography" },
     { name = "grpcio" },
@@ -80,7 +80,7 @@ source = { virtual = "." }
 dev = [
     { name = "buldoz" },
     { name = "buldoz-core" },
-    { name = "buldoz-plugin" },
+    { name = "buldoz-provider" },
     { name = "grpcio-tools" },
     { name = "hypothesis" },
     { name = "jsonpatch" },
@@ -93,7 +93,7 @@ dev = [
 dev = [
     { name = "buldoz", editable = "packages/buldoz-frontend" },
     { name = "buldoz-core", editable = "packages/buldoz-core" },
-    { name = "buldoz-plugin", editable = "packages/buldoz-plugin" },
+    { name = "buldoz-provider", editable = "packages/buldoz-provider" },
     { name = "grpcio-tools", specifier = "==1.86.0" },
     { name = "hypothesis", specifier = ">=6.120" },
     { name = "jsonpatch", specifier = ">=1.33" },

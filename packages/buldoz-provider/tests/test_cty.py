@@ -13,8 +13,8 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from buldoz_plugin import cty
-from buldoz_plugin.cty import (
+from buldoz_provider import cty
+from buldoz_provider.cty import (
     BOOL,
     DYNAMIC,
     NUMBER,
@@ -29,8 +29,8 @@ from buldoz_plugin.cty import (
     Unknown,
     object_type,
 )
-from buldoz_plugin.gen.tfplugin5 import tfplugin5_pb2 as tf5
-from buldoz_plugin.gen.tfplugin6 import tfplugin6_pb2 as tf6
+from buldoz_provider.gen.tfplugin5 import tfplugin5_pb2 as tf5
+from buldoz_provider.gen.tfplugin6 import tfplugin6_pb2 as tf6
 
 H = bytes.fromhex
 

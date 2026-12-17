@@ -3,7 +3,7 @@
 import grpc
 import warnings
 
-from buldoz_plugin.gen.buldoz.v1 import extension_pb2 as buldoz_dot_v1_dot_extension__pb2
+from buldoz_provider.gen.buldoz.v1 import extension_pb2 as buldoz_dot_v1_dot_extension__pb2
 
 GRPC_GENERATED_VERSION = '1.86.0'
 GRPC_VERSION = grpc.__version__

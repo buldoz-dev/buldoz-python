@@ -10,7 +10,7 @@ import zipfile
 
 import pytest
 
-from buldoz_plugin import install as inst
+from buldoz_provider import install as inst
 
 
 def _zip(files: dict[str, bytes]) -> bytes:

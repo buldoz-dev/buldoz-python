@@ -12,9 +12,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from buldoz_plugin import tools
-from buldoz_plugin.goplugin import _negotiable, generate_cert
-from buldoz_plugin.install import InstallError
+from buldoz_provider import tools
+from buldoz_provider.goplugin import _negotiable, generate_cert
+from buldoz_provider.install import InstallError
 
 VERSION = "9.9.9"
 ARCHIVE = f"tofu_{VERSION}_linux_amd64.zip"

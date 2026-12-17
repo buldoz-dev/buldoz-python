@@ -1,5 +1,5 @@
 [project]
-name = "buldoz-plugin"
+name = "buldoz-provider"
 version = "0.1.0"
 description = "Buldoz provider wire protocol: go-plugin handshake, tfplugin6 and buldoz.v1 gRPC stubs"
 license = "Apache-2.0 AND MPL-2.0"
@@ -10,7 +10,7 @@ dependencies = [
     "grpcio-health-checking>=1.86.0",
     "protobuf>=7.35.1,<8",
     "cryptography>=44",
-    # cty msgpack DynamicValues (buldoz_plugin.cty); 1.1 adds Python 3.13 wheels.
+    # cty msgpack DynamicValues (buldoz_provider.cty); 1.1 adds Python 3.13 wheels.
     "msgpack>=1.1",
 ]
 
@@ -19,4 +19,4 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/buldoz_plugin"]
+packages = ["src/buldoz_provider"]
