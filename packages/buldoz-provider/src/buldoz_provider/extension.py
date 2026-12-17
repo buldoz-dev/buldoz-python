@@ -44,7 +44,7 @@ from google.protobuf import duration_pb2, timestamp_pb2
 from .errors import CloudError
 from .gen.buldoz.v1 import extension_pb2 as pb
 from .gen.buldoz.v1 import extension_pb2_grpc as pb_grpc
-from .registry import Registry, TypeSpec
+from .registry import Registry, TypeSpec, strip_paths
 from .tags import tag_map, tags_in_format, tags_list
 
 __all__ = ["CODECS", "PHASE_NAMES", "CloudClient", "CloudError", "CloudSession", "Extension", "error_pb",
@@ -131,6 +131,25 @@ def tags_value(tags: dict[str, str], spec: TypeSpec) -> Any:
 
 PHASE_NAMES = {pb.PHASE_RESOLVE: "resolve", pb.PHASE_OBSERVE: "observe", pb.PHASE_SECRETS: "secrets",
                pb.PHASE_APPLY: "apply"}
+
+
+_TOKEN_PREFIX = "bdzlro1:"
+
+
+def _wrap_token(token: str, then: dict[str, Any]) -> str:
+    """A cloud LRO token with the work left for its end (``then``)."""
+    data = json.dumps({"token": token, "then": then}, sort_keys=True, separators=(",", ":")).encode()
+    return _TOKEN_PREFIX + base64.urlsafe_b64encode(data).decode("ascii")
+
+
+def _unwrap_token(token: str) -> tuple[str, dict[str, Any] | None]:
+    if not token.startswith(_TOKEN_PREFIX):
+        return token, None
+    try:
+        data = json.loads(base64.urlsafe_b64decode(token[len(_TOKEN_PREFIX):]))
+        return data["token"], data["then"]
+    except (ValueError, KeyError, TypeError):
+        raise CloudError({"class": "Invalid", "code": "BadLroToken", "message": "malformed LRO token"}) from None
 
 
 class CloudClient(Protocol):
@@ -244,11 +263,16 @@ class Extension(pb_grpc.ExtensionServicer):
             etag=view.get("etag", ""),
         ))
 
-    def _result(self, spec: TypeSpec, result: dict[str, Any]) -> pb.OperationResult:
+    def _result(self, spec: TypeSpec, result: dict[str, Any], then: dict[str, Any] | None = None
+                ) -> pb.OperationResult:
+        """``then``: what is left to do once a pending operation finishes,
+        carried in its token (opaque to the engine, and it MUST survive
+        restarts, 05: so the token holds it, not this process)."""
         if "pending" in result:
             pending = result["pending"]
+            token = _wrap_token(pending["token"], then) if then else pending["token"]
             return pb.OperationResult(pending=pb.OperationResult.Pending(
-                lro_token=pending["token"], identifier=jv(pending.get("identifier")),
+                lro_token=token, identifier=jv(pending.get("identifier")),
                 retry_after=duration_pb2.Duration(nanos=100_000_000),
             ))
         done = result["done"]
@@ -323,6 +347,11 @@ class Extension(pb_grpc.ExtensionServicer):
                 return
             # No list API (or natural key == primary identifier): one read per value.
             via = pb.Observation.READ
+            if which == "by_natural_key" and not all(isinstance(v, dict) and set(spec.primary) <= set(v)
+                                                     for v in values):
+                # Without a list API a natural key is read by identifier: only when it holds one.
+                raise CloudError({"class": "Invalid", "code": "NaturalKeyNotIdentifier",
+                                  "message": f"{spec.name}: no list API, and its natural key is not its identifier"})
             for value in values:
                 identifier = value if which == "by_ids" else {k: value[k] for k in spec.primary}
                 try:
@@ -447,7 +476,9 @@ class Extension(pb_grpc.ExtensionServicer):
             return pb.OperationResult(error=error_pb(exc))
 
     def _writable(self, spec: TypeSpec, desired: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in desired.items() if k not in spec.read_only and k != spec.tag_property}
+        """What the cloud takes: no read-only property, no provider-assigned part of one."""
+        props = {k: v for k, v in desired.items() if k not in spec.read_only and k != spec.tag_property}
+        return strip_paths(props, spec.nested_read_only)
 
     def _apply(self, spec: TypeSpec, instance: dict[str, Any], request, cloud: CloudSession) -> pb.OperationResult:
         desired = from_jv(request.desired) or {}
@@ -465,18 +496,13 @@ class Extension(pb_grpc.ExtensionServicer):
                 props[spec.tag_property] = tags_value(wanted_tags, spec)
             result = cloud.cloud("create", instance=instance, type=spec.name, properties=props,
                                  client_token=request.client_token or None)
-            if "pending" in result or not spec.tag_property or spec.tag_on_create or not wanted_tags:
+            if not spec.tag_property or spec.tag_on_create or not wanted_tags:
                 return self._result(spec, result)
-            # No tag on create (05 § apply): create, then tag in the same Apply.
-            generated = result["done"].get("generated")
-            ident = result["done"]["identifier"]
-            if spec.steps:
-                tagged = cloud.cloud("update", instance=instance, type=spec.name, identifier=ident,
-                                     properties={spec.tag_property: tags_value(wanted_tags, spec)}, step="tags")
-            else:
-                tagged = cloud.cloud("tag", instance=instance, type=spec.name, identifier=ident,
-                                     tags=tags_list(wanted_tags))
-            return self._done(spec, tagged["done"], generated)
+            # No tag on create (05 § apply): create, then tag — in this Apply, or in
+            # the Poll that sees a pending create finish (the token carries the tags).
+            if "pending" in result:
+                return self._result(spec, result, then={"tag_created": wanted_tags})
+            return self._tag_created(cloud, spec, instance, result["done"], wanted_tags)
 
         if request.op == pb.ApplyRequest.DELETE:
             return self._result(spec, cloud.cloud("delete", instance=instance, type=spec.name,
@@ -502,9 +528,24 @@ class Extension(pb_grpc.ExtensionServicer):
         result = cloud.cloud("update", instance=instance, type=spec.name, identifier=identifier,
                              properties=props, etag=etag) if props else {"done": cloud.cloud(
                                  "read", instance=instance, type=spec.name, identifier=identifier)}
-        if spec.tag_property and spec.tag_api == "separate" and "done" in result:
+        if spec.tag_property and spec.tag_api == "separate":
+            if "pending" in result:  # the Poll that sees the update finish syncs the tags
+                return self._result(spec, result, then={"sync_tags": {
+                    "identifier": identifier, "applied": tag_map(applied.get(spec.tag_property)),
+                    "wanted": wanted_tags}})
             result = self._sync_tags(cloud, spec, instance, identifier, applied, wanted_tags) or result
         return self._result(spec, result)
+
+    def _tag_created(self, cloud: CloudSession, spec: TypeSpec, instance: dict[str, Any], done: dict[str, Any],
+                     wanted: dict[str, str]) -> pb.OperationResult:
+        generated = done.get("generated")
+        ident = done["identifier"]
+        if spec.steps:
+            tagged = cloud.cloud("update", instance=instance, type=spec.name, identifier=ident,
+                                 properties={spec.tag_property: tags_value(wanted, spec)}, step="tags")
+        else:
+            tagged = cloud.cloud("tag", instance=instance, type=spec.name, identifier=ident, tags=tags_list(wanted))
+        return self._done(spec, tagged["done"], generated)
 
     def _merged_tags(self, cloud: CloudSession, spec, instance, identifier, applied, wanted) -> dict[str, str]:
         """Foreign tags survive: only keys we applied before and no longer want go away (03)."""
@@ -528,7 +569,19 @@ class Extension(pb_grpc.ExtensionServicer):
         self._gate(context, request.backend)
         spec = self._spec(request.type, context)
         try:
-            return self._result(spec, self._cloud(request).cloud("poll", token=request.lro_token))
+            token, then = _unwrap_token(request.lro_token)
+            cloud = self._cloud(request)
+            result = cloud.cloud("poll", token=token)
+            if "pending" in result or not then:
+                return self._result(spec, result, then=then)
+            # The operation finished: what the Apply left for then (05 § apply: tags).
+            instance = self._instance(request.backend)
+            if "tag_created" in then:
+                return self._tag_created(cloud, spec, instance, result["done"], then["tag_created"])
+            sync = then["sync_tags"]
+            applied = {spec.tag_property: tags_list(sync["applied"])}
+            result = self._sync_tags(cloud, spec, instance, sync["identifier"], applied, sync["wanted"]) or result
+            return self._result(spec, result)
         except CloudError as exc:
             return pb.OperationResult(error=error_pb(exc))
 

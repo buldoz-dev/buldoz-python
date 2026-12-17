@@ -314,13 +314,18 @@ class Kit(_Throttling):
                               KitCleanupWarning, stacklevel=2)
 
     def settle(self, type_name: str, result: pb.OperationResult, max_polls: int = 50) -> pb.OperationResult.Done:
-        """Follow Pending results with Poll until Done (05 § poll)."""
+        """Follow Pending results with Poll until Done (05 § poll), waiting
+        between polls (doubling from 50 ms, at most 10 s: ~6 min in all) so
+        a real cloud's long-running operation has time to finish."""
+        delay = 0.05
         for _ in range(max_polls):
             kind = result.WhichOneof("result")
             if kind == "done":
                 return result.done
             require(kind == "pending", f"unexpected result {kind}: {result}")
             require(result.pending.lro_token, "Pending without lro_token")
+            time.sleep(delay)
+            delay = min(delay * 2, 10.0)
             result = self.stub.Poll(pb.PollRequest(phase=pb.PHASE_APPLY, backend=self.backend, type=type_name,
                                                    lro_token=result.pending.lro_token))
         raise ContractViolation(f"operation on {type_name} still pending after {max_polls} polls")
@@ -519,10 +524,12 @@ def check_update_and_delete(kit: Kit) -> None:
     stack = _stack("kit-upd")
     sample, done = kit.create("tagged", stack, "upd")
     require(sample.update, "tagged sample must define an update")
-    desired = {**kit.last_desired, **sample.update}  # same identity, only the update changes
+    sent = kit.last_desired
+    desired = {**sent, **sample.update}  # same identity, only the update changes
+    prior = pb.Prior(applied=_jv(sent), observed=done.properties.value, etag=done.etag)  # applied: as sent
     updated = kit.settle(sample.type, kit.apply(pb.ApplyRequest.UPDATE, sample.type, desired=desired,
                                                 identifier=done.identifier, tags=kit.markers(stack, "upd"),
-                                                prior=pb.Prior(applied=done.properties.value, etag=done.etag)))
+                                                prior=prior))
     props = _from_jv(updated.properties.value) or {}
     for key, value in sample.update.items():
         require(props.get(key) == value, f"update: {key} = {props.get(key)!r}, want {value!r}")

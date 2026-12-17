@@ -22,8 +22,54 @@ from buldoz_core.registry import Bundle
 
 
 def _top(paths: list[list[Any]] | None) -> set[str]:
-    """Top-level property names of a list of paths."""
-    return {str(p[0]) for p in (paths or []) if p}
+    """The top-level properties a list of paths names *whole* (length-1 paths).
+    A longer path names a part of its property, never all of it (RDS
+    ``["MasterUserSecret", "SecretArn"]`` is read-only; ``MasterUserSecret``
+    is settable)."""
+    return {str(p[0]) for p in (paths or []) if len(p) == 1}
+
+
+def _nested(paths: list[list[Any]] | None) -> list[tuple[Any, ...]]:
+    """The paths below a top-level property (length > 1), ``"*"`` for every list element."""
+    return [tuple(p) for p in (paths or []) if len(p) > 1]
+
+
+def values_at(value: Any, path: tuple[Any, ...] | list[Any]) -> list[Any]:
+    """The values at ``path`` in ``value`` (``"*"`` expands every list element;
+    missing parts give nothing)."""
+    if not path:
+        return [value]
+    head, rest = path[0], path[1:]
+    if head == "*":
+        return [v for item in value for v in values_at(item, rest)] if isinstance(value, list) else []
+    if isinstance(value, dict) and head in value:
+        return values_at(value[head], rest)
+    if isinstance(value, list) and isinstance(head, int) and 0 <= head < len(value):
+        return values_at(value[head], rest)
+    return []
+
+
+def strip_paths(values: dict[str, Any], paths: list[tuple[Any, ...]]) -> dict[str, Any]:
+    """A copy of ``values`` without the members at ``paths`` (nested paths; the
+    top-level properties stay)."""
+    if not paths or not isinstance(values, dict):
+        return values
+
+    def strip(value: Any, path: tuple[Any, ...]) -> Any:
+        head, rest = path[0], path[1:]
+        if head == "*":
+            return [strip(item, rest) for item in value] if isinstance(value, list) and rest else value
+        if isinstance(value, dict) and head in value:
+            if not rest:
+                return {k: v for k, v in value.items() if k != head}
+            return {**value, head: strip(value[head], rest)}
+        return value
+
+    out = dict(values)
+    for path in paths:
+        if path[0] in out:
+            out[path[0]] = strip(out[path[0]], path[1:])
+    return out
 
 
 @dataclass
@@ -60,15 +106,31 @@ class TypeSpec:
 
     @property
     def create_only(self) -> set[str]:
+        """Top-level properties whose change forces replace (whole)."""
         return _top(self.entry.get("create_only"))
 
     @property
+    def nested_create_only(self) -> list[tuple[Any, ...]]:
+        return _nested(self.entry.get("create_only"))
+
+    @property
     def read_only(self) -> set[str]:
+        """Top-level properties the provider assigns (whole): never sent."""
         return _top(self.entry.get("read_only"))
 
     @property
+    def nested_read_only(self) -> list[tuple[Any, ...]]:
+        """Provider-assigned parts of settable properties: stripped from what is sent."""
+        return _nested(self.entry.get("read_only"))
+
+    @property
     def write_only(self) -> set[str]:
+        """Top-level properties never returned by reads (whole)."""
         return _top(self.entry.get("write_only"))
+
+    @property
+    def nested_write_only(self) -> list[tuple[Any, ...]]:
+        return _nested(self.entry.get("write_only"))
 
     def meta(self, prop: str) -> dict[str, Any]:
         return self.entry.get("properties", {}).get("/" + prop, {})
@@ -183,7 +245,7 @@ class _Types(Mapping[str, TypeSpec]):
         return name in self._bundle.index
 
 
-__all__ = ["Registry", "TypeSpec"]
+__all__ = ["Registry", "TypeSpec", "strip_paths", "values_at"]
 
 
 class Registry:

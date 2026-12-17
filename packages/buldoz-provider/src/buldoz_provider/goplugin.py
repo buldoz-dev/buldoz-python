@@ -57,6 +57,7 @@ import datetime
 import os
 import queue
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -96,6 +97,7 @@ MAGIC_COOKIE_KEY = "TF_PLUGIN_MAGIC_COOKIE"
 MAGIC_COOKIE_VALUE = "d602bf8f470bc67ca7faa0386276bbdd4330efaf76d1a219cb4d6991ca9872b2"
 CORE_PROTOCOL_VERSION = 1
 APP_PROTOCOL_VERSION = 6  # tfplugin6
+MAX_MESSAGE_BYTES = 256 * 1024 * 1024  # both directions, both sides (gRPC defaults to 4 MiB received)
 HEALTH_SERVICE = "plugin"  # go-plugin GRPCServiceName
 
 NOT_A_PLUGIN = (
@@ -259,8 +261,17 @@ def serve(
     os.close(fd)
     os.unlink(path)
 
+    # Ctrl-C in the client's terminal reaches the whole process group: the
+    # client decides when the plugin stops (Shutdown), as go-plugin's Serve
+    # ignores interrupts. A plugin whose client died stops by itself.
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
     stop = threading.Event()
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=max_workers))
+    _watch_parent(stop)
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=max_workers), options=[
+        ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),  # as the client (launch): gRPC's 4 MiB is too small
+        ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
+    ])
     health_servicer = health.HealthServicer()
     health_servicer.set(HEALTH_SERVICE, health_pb2.HealthCheckResponse.SERVING)
     health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
@@ -305,6 +316,25 @@ def serve(
         except OSError:
             pass
     return 0
+
+
+def _watch_parent(stop: threading.Event, interval: float = 1.0) -> None:
+    """Stop serving when the process that started the plugin is gone (it was
+    killed: no Shutdown will come). The parent changes when it dies (the
+    plugin is re-parented to init or a subreaper)."""
+    parent = os.getppid()
+
+    def watch() -> None:
+        while not stop.wait(interval):
+            if os.getppid() != parent:
+                try:
+                    os.write(2, b"plugin client is gone: stopping\n")
+                except OSError:  # its end of the pipe went with it
+                    pass
+                stop.set()
+                return
+
+    threading.Thread(target=watch, name="plugin-parent-watch", daemon=True).start()
 
 
 def _exit_now(timeout: float) -> None:
@@ -418,6 +448,21 @@ def launch(
     process = subprocess.Popen(
         list(command), env=child_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
+    try:
+        return _handshake(process, versions, auto_mtls, client_cert, client_key, timeout)
+    except BaseException as exc:  # never leave the plugin running behind a failed launch
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if isinstance(exc, PluginError):
+            raise
+        if not isinstance(exc, Exception):  # KeyboardInterrupt, SystemExit: theirs to handle
+            raise
+        raise PluginError(f"plugin handshake failed: {type(exc).__name__}: {exc}", "") from exc
+
+
+def _handshake(process: subprocess.Popen, versions: list[int], auto_mtls: bool, client_cert: bytes | None,
+               client_key: bytes | None, timeout: float) -> PluginClient:
     stderr_tail: deque = deque(maxlen=200)
     lines: queue.Queue[str | None] = queue.Queue()
 
@@ -465,13 +510,17 @@ def launch(
     else:
         raise fail(f"unknown address type: {network}")
 
-    options = [("grpc.max_receive_message_length", 256 * 1024 * 1024)]
+    options = [("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
+               ("grpc.max_send_message_length", MAX_MESSAGE_BYTES)]
     server_cert = parts[5] if len(parts) > 5 else ""
     server_cert_pem = None
     if auto_mtls:
         if not server_cert:
             raise fail("plugin did not negotiate AutoMTLS (no server certificate in the handshake)")
-        server_cert_pem = _pem_from_raw_b64_der(server_cert)
+        try:
+            server_cert_pem = _pem_from_raw_b64_der(server_cert)
+        except ValueError as exc:  # not base64, not a DER certificate (binascii.Error is a ValueError)
+            raise fail(f"plugin sent an invalid server certificate in the handshake: {exc}") from None
         credentials = grpc.ssl_channel_credentials(
             root_certificates=server_cert_pem,
             private_key=client_key,

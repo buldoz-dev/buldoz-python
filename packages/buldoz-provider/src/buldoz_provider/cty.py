@@ -69,10 +69,13 @@ __all__ = [
     "is_unknown",
     "object_type",
     "parse_type",
+    "plain",
+    "retype",
     "type_json",
 ]
 
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+_MAX_INT_DIGITS = 64  # integral numbers with more digits stay Decimal (see _number_from_text)
 
 
 class CtyError(ValueError):
@@ -271,6 +274,42 @@ class Unknown:
 UNKNOWN = Unknown()
 
 
+def _dynamic(value: Any, wire_type: Type) -> Any:
+    """A decoded dynamic slot: the value, wrapped in ``Typed`` when its wire
+    type is not the type its literal implies (a ``list(string)`` decodes to a
+    Python list, which would re-encode as a tuple: Terraform then refuses the
+    value, "planned value TupleVal does not match ListVal")."""
+    if value is None or isinstance(value, Unknown) or implied_type(value) == wire_type:
+        return value
+    return Typed(wire_type, value)
+
+
+def plain(value: Any) -> Any:
+    """``value`` without its ``Typed`` wrappers (for code that reads values)."""
+    if isinstance(value, Typed):
+        return plain(value.value)
+    if isinstance(value, dict):
+        return {k: plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [plain(v) for v in value]
+    return value
+
+
+def retype(value: Any, like: Any) -> Any:
+    """``value`` with the ``Typed`` wrappers of ``like`` where they hold the
+    same plain value: a state built from the cloud's answer keeps the wire
+    types Terraform sent for it."""
+    if like is None or isinstance(like, Unknown):
+        return value
+    if isinstance(like, Typed):
+        return like if plain(like) == plain(value) else value
+    if isinstance(value, dict) and isinstance(like, dict):
+        return {k: retype(v, like.get(k)) for k, v in value.items()}
+    if isinstance(value, list) and isinstance(like, list) and len(value) == len(like):
+        return [retype(v, w) for v, w in zip(value, like, strict=True)]
+    return value
+
+
 def is_unknown(value: Any) -> bool:
     return isinstance(value, Unknown)
 
@@ -364,7 +403,9 @@ def _number_from_text(text: str, path: tuple[Any, ...]) -> int | float | Decimal
             return math.inf if number > 0 else -math.inf
         raise CtyError("NaN is not a cty number", path)
     if number == number.to_integral_value():
-        return int(number)
+        # A Python int of a huge exponent ("1e2000000", 9 bytes) takes minutes
+        # to build: past int64's digits it stays a Decimal (same value).
+        return int(number) if number.adjusted() < _MAX_INT_DIGITS else number
     as_float = float(number)
     return as_float if Decimal(as_float) == number else number
 
@@ -394,6 +435,8 @@ def _number_wire(value: int | float | Decimal) -> int | float | str:
         return str(int(Decimal(repr(value))))
     exact = Decimal(value)
     if exact == exact.to_integral_value():
+        if exact.adjusted() >= 19:  # beyond int64 for sure: its digits, without building the int
+            return format(exact.to_integral_value(), "f")
         integer = int(exact)
         return integer if _INT64_MIN <= integer <= _INT64_MAX else str(integer)
     if Decimal(float(exact)) == exact:
@@ -411,6 +454,8 @@ def _number_json(value: int | float | Decimal, path: tuple[Any, ...]) -> Any:
         return value
     exact = Decimal(repr(value)) if isinstance(value, float) else value
     if exact == exact.to_integral_value():
+        if exact.adjusted() >= _MAX_INT_DIGITS:
+            return _RawNumber(format(exact.to_integral_value(), "f"))
         return int(exact)
     return _RawNumber(format(exact, "f"))
 
@@ -571,7 +616,7 @@ def _from_wire(raw: Any, t: Type, path: tuple[Any, ...]) -> Any:
             raise CtyError("dynamic value array must have exactly two elements", path)
         if not isinstance(raw[0], bytes | str):
             raise CtyError("dynamic value: the type must be JSON bytes", path)
-        return _from_wire(raw[1], parse_type(raw[0]), path)
+        return _dynamic(_from_wire(raw[1], wire_type := parse_type(raw[0]), path), wire_type)
     if raw is None:
         return None
     if t == STRING:
@@ -711,7 +756,8 @@ def _from_json(raw: Any, t: Type, path: tuple[Any, ...]) -> Any:
             raise CtyError("missing type in dynamically-typed value", path)
         if "value" not in raw:
             raise CtyError("missing value in dynamically-typed value", path)
-        return _from_json(raw["value"], _parse_type(raw["type"]), path)
+        wire_type = _parse_type(raw["type"])
+        return _dynamic(_from_json(raw["value"], wire_type, path), wire_type)
     if t == NUMBER:
         return _check_number(raw, path)
     if t == STRING:

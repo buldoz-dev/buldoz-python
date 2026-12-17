@@ -1,0 +1,357 @@
+"""The registry-driven surfaces (``extension``, ``plain``) on a small in-memory
+cloud: nested property paths, LROs (pending tags, plain-mode polling and
+timeout), integer identifiers, configured provider-computed values, natural
+keys that are not the identifier."""
+
+from __future__ import annotations
+
+import copy
+import itertools
+import json
+from typing import Any
+
+import pytest
+
+from buldoz_core.registry import write_bundle
+from buldoz_provider import plain as plain_module
+from buldoz_provider.errors import CloudError
+from buldoz_provider.extension import Extension, from_jv, jv
+from buldoz_provider.gen.buldoz.v1 import extension_pb2 as pb
+from buldoz_provider.gen.tfplugin6 import tfplugin6_pb2 as tf
+from buldoz_provider.plain import Provider, dv, from_dv, tf_schema
+from buldoz_provider.registry import Registry
+
+INSTANCE = {"partition": "fake", "account": "000000000001", "region": "eu-west-3"}
+TAG = {"type": "object", "additionalProperties": False, "required": ["Key", "Value"],
+       "properties": {"Key": {"type": "string"}, "Value": {"type": "string"}}}
+
+
+def _entry(type_name: str, **extra: Any) -> dict[str, Any]:
+    entry = {
+        "entry_version": "0.1", "type": type_name, "description": "t",
+        "schema": {"type": "object", "additionalProperties": False, "properties": {
+            "Id": {"type": "string"}, "Name": {"type": "string"},
+            "Secret": {"type": "object", "properties": {"Arn": {"type": "string"}, "Kms": {"type": "string"}}},
+            "Net": {"type": "object", "properties": {"Cidr": {"type": "string"}, "Desc": {"type": "string"}}},
+            "Endpoint": {"type": "string"},
+            "Tags": {"type": "array", "items": TAG},
+        }},
+        "identity": {"primary": [["Id"]], "location": "regional", "assigned": "provider", "natural_key": [["Name"]]},
+        "ownership": {"strategy": "tags", "idempotency": "none", "tag_property": ["Tags"], "tag_format": "list_kv",
+                      "tag_on_create": False, "tag_api": "separate"},
+        "observe": {"bulk": False, "selectors": ["by_ids", "by_natural_key"]},
+        "read_only": [["Id"], ["Secret", "Arn"]],
+        "create_only": [["Net", "Cidr"]],
+        "properties": {"/Endpoint": {"provider_computed": True}},
+        "names": {"/Id": "id", "/Name": "name", "/Secret": "secret", "/Net": "net", "/Endpoint": "endpoint",
+                  "/Tags": "tags"},
+    }
+    entry.update(extra)
+    return entry
+
+
+@pytest.fixture
+def registry(tmp_path) -> Registry:
+    numbered = _entry("fake:Numbered", identity={"primary": [["Num"]], "location": "regional", "assigned": "provider"})
+    numbered["schema"]["properties"]["Num"] = {"type": "integer"}
+    numbered["read_only"] = [["Num"]]
+    numbered["names"]["/Num"] = "num"
+    write_bundle(tmp_path, ns="fake", version="1", entries=[
+        _entry("fake:Db", lro=["create", "update"], timeouts={"create": "PT2S"}), numbered])
+    return Registry(tmp_path)
+
+
+class Cloud:
+    """Objects in memory; ``pending`` ops answer Pending for ``polls`` polls."""
+
+    def __init__(self, pending: tuple[str, ...] = (), polls: int = 1):
+        self.objects: dict[str, dict[str, Any]] = {}
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.pending, self.polls = pending, polls
+        self._ops: dict[str, list[Any]] = {}
+        self._ids = itertools.count(1)
+
+    def view(self, ident: str) -> dict[str, Any]:
+        props = copy.deepcopy(self.objects[ident])
+        return {"pid": f"fake/{ident}", "identifier": {"Id": ident}, "properties": props, "etag": ""}
+
+    def _finish(self, op: str, ident: str) -> dict[str, Any]:
+        if op in self.pending:
+            token = f"t{len(self._ops)}"
+            self._ops[token] = [self.polls, ident]
+            return {"pending": {"token": token, "identifier": {"Id": ident}}}
+        return {"done": self.view(ident)}
+
+    def cloud(self, op: str, /, **params: Any) -> Any:
+        params.pop("auth", None)
+        self.calls.append((op, params))
+        if op == "config":
+            return {"extension": True}
+        if op == "create":
+            ident = f"id-{next(self._ids)}"
+            props = dict(params["properties"])
+            assert "Arn" not in (props.get("Secret") or {}), "a provider-assigned part was sent"
+            if "Secret" in props:
+                props["Secret"] = {**props["Secret"], "Arn": f"arn:{ident}"}
+            self.objects[ident] = {**props, "Id": ident, "Endpoint": "e1"}
+            return self._finish("create", ident)
+        ident = (params.get("identifier") or {}).get("Id")
+        if op == "read":
+            if ident not in self.objects:
+                raise CloudError({"class": "NotFound", "code": "NoSuch", "message": ident})
+            return self.view(ident)
+        if op == "update":
+            assert "Arn" not in (params["properties"].get("Secret") or {})
+            self.objects[ident].update(params["properties"])
+            return self._finish("update", ident)
+        if op == "tag":
+            tags = {t["Key"]: t["Value"] for t in self.objects[ident].get("Tags") or []}
+            tags.update({t["Key"]: t["Value"] for t in params["tags"]})
+            self.objects[ident]["Tags"] = [{"Key": k, "Value": v} for k, v in sorted(tags.items())]
+            return {"done": self.view(ident)}
+        if op == "untag":
+            self.objects[ident]["Tags"] = [t for t in self.objects[ident].get("Tags") or []
+                                           if t["Key"] not in params["keys"]]
+            return {"done": self.view(ident)}
+        if op == "poll":
+            left, ident = self._ops[params["token"]]
+            if left > 0:
+                self._ops[params["token"]][0] -= 1
+                return {"pending": {"token": params["token"], "identifier": {"Id": ident}}}
+            return {"done": self.view(ident)}
+        raise AssertionError(op)
+
+
+class _Ext(Extension):
+    def __init__(self, registry: Registry, cloud: Cloud):
+        super().__init__(registry, dict(registry.bundle.index))
+        self.fake = cloud
+
+    def _client(self) -> Cloud:
+        return self.fake
+
+
+class _Plain(Provider):
+    identity_data_source = "fake_caller_identity"
+
+    def __init__(self, registry: Registry, cloud: Cloud):
+        super().__init__(registry)
+        self.fake = cloud
+        self._instance = dict(INSTANCE)
+
+    def _cloud(self) -> Cloud:
+        return self.fake
+
+
+BACKEND = pb.BackendConfig(backend_id="fake.main", config=jv(INSTANCE))
+
+
+def _apply(ext: _Ext, op: int, desired: dict[str, Any], **extra: Any) -> pb.OperationResult:
+    request = pb.ApplyRequest(op=op, type="fake:Db", backend=BACKEND, desired=jv(desired),
+                              ownership_tags={"buldoz:stack": "s"}, **extra)
+    return ext.Apply(request, None)
+
+
+def _poll(ext: _Ext, token: str) -> pb.OperationResult:
+    return ext.Poll(pb.PollRequest(type="fake:Db", backend=BACKEND, lro_token=token), None)
+
+
+def _tags(cloud: Cloud, ident: str) -> dict[str, str]:
+    return {t["Key"]: t["Value"] for t in cloud.objects[ident].get("Tags") or []}
+
+
+# ---------------------------------------------------------------------------- finding 3: nested paths
+
+
+def test_registry_top_level_classes_only_name_whole_properties(registry):
+    spec = registry.get("fake:Db")
+    assert spec.read_only == {"Id"} and spec.nested_read_only == [("Secret", "Arn")]
+    assert spec.create_only == set() and spec.nested_create_only == [("Net", "Cidr")]
+
+
+def test_extension_sends_a_property_with_a_read_only_part(registry):
+    cloud = Cloud()
+    ext = _Ext(registry, cloud)
+    done = _apply(ext, pb.ApplyRequest.CREATE, {"Name": "n", "Secret": {"Kms": "k", "Arn": "stale"}}).done
+    create = next(params for op, params in cloud.calls if op == "create")
+    assert create["properties"]["Secret"] == {"Kms": "k"}  # the provider-assigned part is not sent
+    assert from_jv(done.properties.value)["Secret"] == {"Kms": "k", "Arn": "arn:id-1"}
+
+
+def test_plain_schema_and_plan_with_nested_paths(registry):
+    attributes = {a.name: a for a in tf_schema(registry.get("fake:Db")).block.attributes}
+    assert attributes["Secret"].optional and attributes["Secret"].computed  # settable, with provider parts
+    assert attributes["Net"].optional and not attributes["Net"].computed
+    plain = _Plain(registry, Cloud())
+    prior = {"Id": "id-1", "Name": "n", "Secret": {"Kms": "k"}, "Net": {"Cidr": "10.0.0.0/16", "Desc": "a"},
+             "Endpoint": "e1", "Tags": None}
+
+    def plan(net):
+        proposed = {**prior, "Net": net}
+        config = {k: v for k, v in proposed.items() if k not in ("Id", "Endpoint")}
+        return plain.PlanResourceChange(tf.PlanResourceChange.Request(
+            type_name="fake_db", prior_state=dv(prior), proposed_new_state=dv(proposed), config=dv(config)), None)
+
+    assert not plan({"Cidr": "10.0.0.0/16", "Desc": "b"}).requires_replace  # another part of Net: an update
+    [path] = plan({"Cidr": "10.1.0.0/16", "Desc": "a"}).requires_replace  # the create-only part: a replace
+    assert path.steps[0].attribute_name == "Net"
+
+
+def test_plain_create_round_trips_a_property_with_a_read_only_part(registry):
+    cloud = Cloud()
+    plain = _Plain(registry, cloud)
+    config = {"Id": None, "Name": "n", "Secret": {"Kms": "k"}, "Net": None, "Endpoint": None, "Tags": None}
+    response = plain.ApplyResourceChange(tf.ApplyResourceChange.Request(
+        type_name="fake_db", prior_state=dv(None), planned_state=dv(config), config=dv(config)), None)
+    assert not response.diagnostics
+    state = from_dv(response.new_state)
+    assert state["Secret"] == {"Kms": "k"}  # equal to the configuration: Terraform's consistency check holds
+    assert cloud.objects["id-1"]["Secret"]["Arn"] == "arn:id-1"
+
+
+# ---------------------------------------------------------------------------- finding 11: pending tags
+
+
+def test_extension_pending_create_is_tagged_when_its_poll_finishes(registry):
+    cloud = Cloud(pending=("create",), polls=2)
+    ext = _Ext(registry, cloud)
+    result = _apply(ext, pb.ApplyRequest.CREATE, {"Name": "n", "Tags": [{"Key": "team", "Value": "a"}]})
+    token = result.pending.lro_token
+    assert token and _tags(cloud, "id-1") == {}
+    while result.WhichOneof("result") == "pending":
+        result = _poll(ext, result.pending.lro_token)
+    assert result.WhichOneof("result") == "done"
+    assert _tags(cloud, "id-1") == {"buldoz:stack": "s", "team": "a"}
+    assert from_jv(result.done.properties.value)["Tags"] == [{"Key": "buldoz:stack", "Value": "s"},
+                                                            {"Key": "team", "Value": "a"}]
+
+
+def test_extension_pending_update_syncs_tags_when_its_poll_finishes(registry):
+    cloud = Cloud(pending=("update",), polls=1)
+    cloud.objects["id-9"] = {"Id": "id-9", "Name": "n", "Tags": [{"Key": "buldoz:stack", "Value": "s"},
+                                                                 {"Key": "old", "Value": "x"}]}
+    ext = _Ext(registry, cloud)
+    applied = {"Name": "n", "Tags": [{"Key": "buldoz:stack", "Value": "s"}, {"Key": "old", "Value": "x"}]}
+    result = _apply(ext, pb.ApplyRequest.UPDATE, {"Name": "m", "Tags": [{"Key": "new", "Value": "y"}]},
+                    identifier=jv({"Id": "id-9"}), prior=pb.Prior(applied=jv(applied)))
+    assert result.WhichOneof("result") == "pending"
+    while result.WhichOneof("result") == "pending":
+        result = _poll(ext, result.pending.lro_token)
+    assert _tags(cloud, "id-9") == {"buldoz:stack": "s", "new": "y"}
+
+
+def test_foreign_tokens_pass_through_poll(registry):
+    cloud = Cloud(pending=("create",), polls=0)
+    ext = _Ext(registry, cloud)
+    result = _apply(ext, pb.ApplyRequest.CREATE, {"Name": "n"})  # only ownership tags: still wrapped
+    inner = next(iter(cloud._ops))  # noqa: SLF001
+    assert _poll(ext, inner).WhichOneof("result") == "done"  # a cloud token as is: polled as is
+    assert _poll(ext, "bdzlro1:%%%").error.raw.code == "BadLroToken"
+    assert result.pending.lro_token != inner
+
+
+# ---------------------------------------------------------------------------- finding 10: plain LRO
+
+
+def test_plain_lro_backs_off_and_finishes(registry, monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(plain_module.time, "sleep", sleeps.append)
+    cloud = Cloud(pending=("create",), polls=6)
+    plain = _Plain(registry, cloud)
+    config = {"Id": None, "Name": "n", "Secret": None, "Net": None, "Endpoint": None, "Tags": None}
+    response = plain.ApplyResourceChange(tf.ApplyResourceChange.Request(
+        type_name="fake_db", prior_state=dv(None), planned_state=dv(config), config=dv(config)), None)
+    assert not response.diagnostics and from_dv(response.new_state)["Id"] == "id-1"
+    assert sleeps == sorted(sleeps) and sleeps[-1] > sleeps[0]  # growing waits
+
+
+def test_plain_lro_timeout_keeps_the_object_in_state(registry, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(plain_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(plain_module.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    cloud = Cloud(pending=("create",), polls=10_000)
+    plain = _Plain(registry, cloud)
+    config = {"Id": None, "Name": "n", "Secret": None, "Net": None, "Endpoint": None, "Tags": None}
+    response = plain.ApplyResourceChange(tf.ApplyResourceChange.Request(
+        type_name="fake_db", prior_state=dv(None), planned_state=dv(config), config=dv(config)), None)
+    assert [d.summary for d in response.diagnostics] == ["Fatal: LroTimeout"]
+    assert from_dv(response.new_state)["Id"] == "id-1"  # not orphaned: Terraform keeps (and taints) it
+    assert 2.0 <= clock[0] < 10  # the entry's timeouts.create (PT2S), not a fixed poll count
+
+
+# ---------------------------------------------------------------------------- finding 20: integer identifiers
+
+
+def test_plain_identity_of_an_integer_identifier(registry):
+    plain = _Plain(registry, Cloud())
+    schema = plain.GetResourceIdentitySchemas(tf.GetResourceIdentitySchemas.Request(), None)
+    assert schema.identity_schemas["fake_numbered"].identity_attributes[0].type == b'"number"'
+    spec = registry.get("fake:Numbered")
+    identity = plain._identity(spec, {"Num": 42}, plain_module.MSGPACK)  # noqa: SLF001
+    assert identity is not None  # encoded as a number, not refused as "string is required"
+
+
+# ---------------------------------------------------------------------------- lower: provider_computed configured
+
+
+def test_plain_plan_keeps_a_configured_provider_computed_value(registry):
+    plain = _Plain(registry, Cloud())
+    prior = {"Id": "id-1", "Name": "n", "Secret": None, "Net": None, "Endpoint": "e1", "Tags": None}
+    for endpoint, expect_unknown in (("mine", False), (None, True)):
+        proposed = {**prior, "Name": "m", "Endpoint": endpoint if endpoint else "e1"}
+        config = {**{k: None for k in prior}, "Name": "m", "Endpoint": endpoint}
+        planned = plain.PlanResourceChange(tf.PlanResourceChange.Request(
+            type_name="fake_db", prior_state=dv(prior), proposed_new_state=dv(proposed), config=dv(config)), None)
+        unknown = json.loads(planned.planned_private or b"{}").get("unknown_paths", [])
+        assert (["Endpoint"] in unknown) is expect_unknown
+        if not expect_unknown:
+            assert from_dv(planned.planned_state)["Endpoint"] == "mine"
+
+
+# ---------------------------------------------------------------------------- lower: natural key read
+
+
+def test_observe_by_natural_key_without_identifier_is_a_partial_error(registry):
+    cloud = Cloud()
+    ext = _Ext(registry, cloud)
+    request = pb.ObserveBatchRequest(backend=BACKEND, requests=[
+        pb.ObserveRequest(request_id=1, type="fake:Db", by_natural_key=pb.ByNaturalKey(keys=[jv({"Name": "n"})]))])
+    responses = list(ext.ObserveBatch(request, None))
+    assert [r.WhichOneof("result") for r in responses] == ["partial", "done"]
+    assert responses[0].partial.error.raw.code == "NaturalKeyNotIdentifier"
+
+
+# ---------------------------------------------------------------------------- finding 4: dynamic wire types
+
+
+def test_plain_dynamic_values_keep_their_wire_type(tmp_path):
+    """A ``list(string)`` in a dynamic attribute comes back as a ``list(string)``
+    in the new state (not a tuple: Terraform refuses that, "planned value
+    TupleVal does not match ListVal"), through apply and read."""
+    from buldoz_provider import cty
+
+    entry = _entry("fake:Dyn")
+    entry["schema"]["properties"]["Value"] = {"type": ["string", "array"], "items": {"type": "string"}}
+    entry["names"]["/Value"] = "value"
+    write_bundle(tmp_path, ns="fake", version="1", entries=[entry])
+    registry = Registry(tmp_path)
+    cloud = Cloud()
+    plain = _Plain(registry, cloud)
+    t = cty.block_type(tf_schema(registry.get("fake:Dyn")).block)
+    assert t.attrs["Value"] == cty.DYNAMIC
+    value = cty.Typed(cty.ListType(cty.STRING), ["a", "b"])
+    config = {"Id": None, "Name": "n", "Secret": None, "Net": None, "Endpoint": None, "Tags": None, "Value": value}
+    planned = {**config, "Id": cty.UNKNOWN, "Endpoint": cty.UNKNOWN}
+
+    def msgpack(v):
+        return tf.DynamicValue(msgpack=cty.encode_msgpack(v, t))
+
+    response = plain.ApplyResourceChange(tf.ApplyResourceChange.Request(
+        type_name="fake_dyn", prior_state=msgpack(None), planned_state=msgpack(planned), config=msgpack(config)), None)
+    assert not response.diagnostics
+    state = from_dv(response.new_state, t)
+    assert state["Value"] == value and state["Id"] == "id-1"
+    assert cloud.objects["id-1"]["Value"] == ["a", "b"]  # the cloud sees plain JSON
+
+    read = plain.ReadResource(tf.ReadResource.Request(type_name="fake_dyn", current_state=response.new_state), None)
+    assert not read.diagnostics and from_dv(read.new_state, t)["Value"] == value

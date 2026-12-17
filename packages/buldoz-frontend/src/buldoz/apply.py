@@ -22,7 +22,7 @@ import json
 from typing import Any
 
 from ._program import BuldozError, program
-from .output import Output, to_ir
+from .output import Marks, Output, _any_sensitive, to_ir
 
 __all__ = ["apply", "resolve_known"]
 
@@ -38,8 +38,10 @@ def apply(output: Output, fn: Any) -> Output:
     origin = capture(2)[0]
     inputs = output._inputs if output._inputs is not None else output
     combined = output._inputs is not None
-    sensitive = output._sensitive
+    sensitive = output._sensitive or _any_sensitive(inputs)
 
+    # The key holds the inputs' sensitivity too: the same function on the same
+    # text, once plain and once secret, gives two results (15).
     key = (id(fn), _inputs_key(inputs))
     cached = program().apply_cache.get(key)
     if cached is not None and cached[0] is fn:
@@ -53,7 +55,8 @@ def apply(output: Output, fn: Any) -> Output:
             raise
         out = Output.from_input(result)
         if sensitive and not out._sensitive:
-            out = Output(out._value, known=out._known, sensitive=True, inputs=out._inputs)
+            out = Output(out._value, known=out._known, sensitive=True, inputs=out._inputs,
+                         secret_text=not out._known)  # an unknown result built from the known secret
     else:
         out = _trace(fn, inputs, combined, sensitive, origin)
     program().apply_cache[key] = (fn, out)
@@ -182,15 +185,19 @@ def _ask_engine(address: str, path: list[Any], node: dict[str, Any]) -> tuple[bo
 
 def _trace(fn: Any, inputs: Any, combined: bool, sensitive: bool, origin: Any) -> Output:
     unknown: list[Output] = []
+    secret_text = False  # the plaintext of a sensitive input reaches the result
 
     def placeholder(value: Any) -> Any:
+        nonlocal secret_text
         if isinstance(value, Output):
             if value._inputs is not None:
                 return materialize(value._inputs)
             if value._known:
+                secret_text = secret_text or _any_sensitive(value)
                 return value._value
             known, plain = resolve_known(value._value)
             if known:
+                secret_text = secret_text or value._sensitive
                 return plain
             unknown.append(value)
             return value._token()
@@ -214,8 +221,9 @@ def _trace(fn: Any, inputs: Any, combined: bool, sensitive: bool, origin: Any) -
             f"it inspects the value instead of only building text or structure — {HINT}",
             origin,
         ) from None
+    marks: Marks = []
     try:
-        ir = to_ir(result, ("apply",))  # splits tokens; a damaged token raises here
+        ir = to_ir(result, ("apply",), marks)  # splits tokens; a damaged token raises here
     except BuldozError as exc:
         raise BuldozError(f"apply(): {exc} — {HINT}", origin) from None
     for output in unknown:  # every unknown input must reach the result intact
@@ -225,9 +233,11 @@ def _trace(fn: Any, inputs: Any, combined: bool, sensitive: bool, origin: Any) -
                 f"intact: compared, measured, parsed or dropped) — {HINT}",
                 origin,
             )
+    sensitive = sensitive or bool(marks)  # a token of a sensitive value the function captured
+    secret_text = secret_text or any(literal for _, literal in marks)
     if not _has_tag(ir):
         return Output(ir, known=True, sensitive=sensitive)
-    return Output(ir, known=False, sensitive=sensitive)
+    return Output(ir, known=False, sensitive=sensitive, secret_text=sensitive and secret_text)
 
 
 def _pieces(ir: Any) -> list[Any]:
@@ -252,7 +262,10 @@ def _contains(haystack: Any, needle: Any) -> bool:
 
 
 def _inputs_key(inputs: Any) -> str:
+    marks: Marks = []
     try:
-        return json.dumps(to_ir(inputs), sort_keys=True, ensure_ascii=False)
-    except BuldozError:
-        return repr(id(inputs))
+        ir = to_ir(inputs, (), marks)
+        return json.dumps([ir, sorted({(p, lit) for p, lit in marks}, key=repr)], sort_keys=True,
+                          ensure_ascii=False)
+    except (BuldozError, TypeError, ValueError):
+        return f"id:{id(inputs)}"

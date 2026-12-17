@@ -34,6 +34,7 @@ classifies (05 § Errors in fallback).
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -45,14 +46,33 @@ from .errors import CloudError
 from .extension import CloudClient
 from .gen.tfplugin6 import tfplugin6_pb2 as tf
 from .gen.tfplugin6 import tfplugin6_pb2_grpc as tf_grpc
-from .registry import Registry, TypeSpec
+from .registry import Registry, TypeSpec, strip_paths, values_at
 from .tags import tag_map, tags_list
 
 __all__ = ["Provider", "tf_schema", "tf_type_name"]
 
 _CTY = {"string": b'"string"', "integer": b'"number"', "number": b'"number"', "boolean": b'"bool"'}
-_POLL_INTERVAL = 0.02
-_MAX_POLLS = 3000
+_POLL_INTERVAL = 0.02  # first wait of an LRO poll; doubles up to _MAX_POLL_INTERVAL
+_MAX_POLL_INTERVAL = 5.0
+_LRO_TIMEOUT = 3600.0  # seconds, when the registry entry declares no timeout for the operation
+_ISO_DURATION = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
+
+
+class _LroTimeout(CloudError):
+    """An LRO still running at its deadline; ``identifier`` as far as known."""
+
+    def __init__(self, identifier: Any):
+        super().__init__({"class": "Fatal", "code": "LroTimeout",
+                          "message": "operation did not finish before its timeout (registry `timeouts`)"})
+        self.identifier = identifier
+
+
+def _seconds(duration: Any) -> float | None:
+    match = _ISO_DURATION.match(duration) if isinstance(duration, str) else None
+    if match is None:
+        return None
+    days, hours, minutes, secs = (int(g or 0) for g in match.groups())
+    return float(((days * 24 + hours) * 60 + minutes) * 60 + secs) or None
 
 
 # --------------------------------------------------------------------------- lazy maps
@@ -113,9 +133,38 @@ def tf_type_name(type_name: str) -> str:
 
 
 def _computed(spec: TypeSpec, name: str) -> bool:
-    """Set by the provider: read-only, provider-computed, or defaulted when the
-    configuration leaves it out (Optional+Computed in Terraform terms)."""
-    return name in spec.read_only or name in spec.provider_computed or name in spec.defaults
+    """Set by the provider: read-only, provider-computed, defaulted when the
+    configuration leaves it out, or holding provider-assigned parts (a nested
+    read-only path) — Optional+Computed in Terraform terms. A write-only
+    attribute is never computed."""
+    if name in _write_only(spec):
+        return False
+    return (name in spec.read_only or name in spec.provider_computed or name in spec.defaults
+            or name in _partly_read_only(spec))
+
+
+def _write_only(spec: TypeSpec) -> set[str]:
+    """Attributes kept out of state: write-only properties, and every property
+    with a write-only part (Terraform's write_only is per attribute: a
+    dynamic attribute cannot keep one member out of state)."""
+    return spec.write_only | {str(p[0]) for p in spec.nested_write_only}
+
+
+def _partly_read_only(spec: TypeSpec) -> set[str]:
+    """Settable attributes with provider-assigned parts; those parts are kept
+    out of plain-mode state and never sent (the configured value round-trips)."""
+    return {str(p[0]) for p in spec.nested_read_only}
+
+
+def _replace_paths(spec: TypeSpec, prior: dict[str, Any], planned: dict[str, Any]) -> list[str]:
+    """Attributes whose create-only part (whole or nested path) changes."""
+    out = {n for n in spec.create_only if prior.get(n) != planned.get(n)}
+    for path in spec.nested_create_only:
+        name = str(path[0])
+        before, after = cty.plain(prior.get(name)), cty.plain(planned.get(name))
+        if values_at(before, path[1:]) != values_at(after, path[1:]):
+            out.add(name)
+    return sorted(out)
 
 
 def tf_schema(spec: TypeSpec) -> tf.Schema:
@@ -134,7 +183,7 @@ def tf_schema(spec: TypeSpec) -> tf.Schema:
             optional=name not in required and not read_only,
             computed=_computed(spec, name),
             sensitive=bool(spec.meta(name).get("sensitive")),
-            write_only=name in spec.write_only,
+            write_only=name in _write_only(spec),
         ))
     return tf.Schema(version=1, block=tf.Schema.Block(attributes=attributes))
 
@@ -146,10 +195,22 @@ def _list_schema() -> tf.Schema:
     ]))
 
 
+def _identity_attribute_types(spec: TypeSpec) -> dict[str, bytes]:
+    """Each primary identifier attribute's cty type: its property's scalar type
+    (an integer id is a number — a string slot would fail to encode it, and
+    the object would be orphaned); string otherwise."""
+    properties = spec.entry.get("schema", {}).get("properties", {})
+    out = {}
+    for name in spec.primary:
+        kind = (properties.get(name) or {}).get("type")
+        out[name] = _CTY.get(kind, b'"string"') if isinstance(kind, str) else b'"string"'
+    return out
+
+
 def _identity_schema(spec: TypeSpec) -> tf.ResourceIdentitySchema:
     return tf.ResourceIdentitySchema(version=1, identity_attributes=[
-        tf.ResourceIdentitySchema.IdentityAttribute(name=k, type=b'"string"', required_for_import=True)
-        for k in spec.primary
+        tf.ResourceIdentitySchema.IdentityAttribute(name=k, type=t, required_for_import=True)
+        for k, t in _identity_attribute_types(spec).items()
     ])
 
 
@@ -194,8 +255,10 @@ def _jsonable(value: Any) -> Any:
     """What the operation API (JSON) can take: unknowns → null, Decimals → int/float."""
     if isinstance(value, cty.Unknown):
         return None
-    if isinstance(value, Decimal):
-        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, cty.Typed):
+        return _jsonable(value.value)
+    if isinstance(value, Decimal):  # an int only within what Python can write as text (4300 digits)
+        return int(value) if value == value.to_integral_value() and value.adjusted() < 4000 else float(value)
     if isinstance(value, dict):
         return {k: _jsonable(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -265,8 +328,8 @@ class Provider(tf_grpc.ProviderServicer):
         self._seen_msgpack = False  # sticky: answers value-less requests in msgpack
         # Implied (wire) types of each schema, for msgpack (computed on first use).
         self._resource_types = _Lazy(lambda n: cty.block_type(tf_schema(self._by_tf[n]).block), self._by_tf)
-        self._identity_types = _Lazy(lambda n: cty.object_type({k: cty.STRING for k in self._by_tf[n].primary}),
-                                     self._by_tf)
+        self._identity_types = _Lazy(lambda n: cty.object_type({
+            k: cty.parse_type(t) for k, t in _identity_attribute_types(self._by_tf[n]).items()}), self._by_tf)
         self._provider_type = cty.block_type(_provider_schema().block)
         self._data_type = cty.block_type(_data_source_schema().block)
         self._list_type = cty.block_type(_list_schema().block)
@@ -321,23 +384,34 @@ class Provider(tf_grpc.ProviderServicer):
     def _spec(self, tf_name: str) -> TypeSpec | None:
         return self._by_tf.get(tf_name)
 
-    def _settle(self, result: dict[str, Any]) -> dict[str, Any]:
-        """Block on an LRO (plain providers never return Pending)."""
-        for _ in range(_MAX_POLLS):
-            if "done" in result:
-                return result["done"]
-            time.sleep(_POLL_INTERVAL)
-            result = self._call("poll", token=result["pending"]["token"])
-        raise CloudError({"class": "Fatal", "code": "LroTimeout", "message": "operation did not finish"})
+    def _settle(self, result: dict[str, Any], spec: TypeSpec | None = None, op: str = "update") -> dict[str, Any]:
+        """Block on an LRO (plain providers never return Pending): poll with a
+        growing interval until the entry's ``timeouts[op]`` (an hour when it
+        declares none); past it, ``_LroTimeout`` carries the identifier."""
+        timeout = _seconds(((spec.entry.get("timeouts") or {}) if spec else {}).get(op)) or _LRO_TIMEOUT
+        deadline = time.monotonic() + timeout
+        interval = _POLL_INTERVAL
+        identifier = None
+        while "done" not in result:
+            pending = result["pending"]
+            identifier = pending.get("identifier") or identifier
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise _LroTimeout(identifier)
+            time.sleep(min(interval, left))
+            interval = min(interval * 2, _MAX_POLL_INTERVAL)
+            result = self._call("poll", token=pending["token"])
+        return result["done"]
 
     def _state(self, spec: TypeSpec, view: dict[str, Any], carry: dict[str, Any] | None = None) -> dict[str, Any]:
         """Full state object: every schema attribute; write-only attributes are
         never stored; generated secrets come from the create response (``carry``)."""
         props = view.get("properties", {})
         state = {name: props.get(name) for name in spec.entry.get("schema", {}).get("properties", {})}
+        state = strip_paths(state, spec.nested_read_only)
         for name in spec.generated_secrets:
             state[name] = (carry or {}).get(name)
-        for name in spec.write_only:
+        for name in _write_only(spec):
             state[name] = None
         return state
 
@@ -457,7 +531,8 @@ class Provider(tf_grpc.ProviderServicer):
                 self._not_configured() if spec else _diag("Invalid: UnknownResourceType", request.type_name)])
         t = self._resource_types[request.type_name]
         wire = self._wire(request.current_state)
-        current = from_dv(request.current_state, t)
+        typed_current = from_dv(request.current_state, t)
+        current = cty.plain(typed_current)
         if not current:
             return tf.ReadResource.Response(new_state=self._out(None, t, wire))
         identifier = {k: current.get(k) for k in spec.primary}
@@ -467,7 +542,7 @@ class Provider(tf_grpc.ProviderServicer):
             if exc.error_class == "NotFound":  # gone: Terraform removes it from state
                 return tf.ReadResource.Response(new_state=self._out(None, t, wire))
             return tf.ReadResource.Response(new_state=request.current_state, diagnostics=[_cloud_diag(exc)])
-        state = self._state(spec, view, carry=current)
+        state = cty.retype(self._state(spec, view, carry=current), typed_current)  # keep the wire types (_retyped)
         response = tf.ReadResource.Response(new_state=self._out(state, t, wire), private=request.private)
         identity = self._identity(spec, state, wire)
         if identity is not None:
@@ -497,32 +572,46 @@ class Provider(tf_grpc.ProviderServicer):
         for name in names:  # Optional+Computed defaults are known at plan time
             if name in defaults and name not in spec.read_only and config.get(name) is None:
                 planned[name] = defaults[name]
-        for name in spec.write_only:
+        write_only = _write_only(spec)
+        for name in write_only:
             planned[name] = None  # never in state; the value travels in config only
+        partly = _partly_read_only(spec)
+
+        def provider_sets(name: str) -> bool:
+            """Decided by the provider at apply, so unknown in the plan. A value
+            the configuration sets is planned as set (Terraform requires the
+            plan to keep it), even on a provider-computed attribute."""
+            if name in write_only:
+                return False
+            if name in spec.read_only:
+                return True
+            return config.get(name) is None and (name in spec.provider_computed or name in partly)
+
         response = tf.PlanResourceChange.Response()
         if not prior:  # create: everything the provider sets is unknown
             for name in names:
-                if (name in spec.read_only or name in spec.provider_computed) and name not in spec.write_only:
+                if provider_sets(name):
                     unknown.mark(planned, name)
         else:
-            replace = [n for n in sorted(spec.create_only) if prior.get(n) != planned.get(n)]
-            changed = [n for n in names if n not in spec.read_only and n not in spec.write_only
+            replace = _replace_paths(spec, prior, planned)
+            changed = [n for n in names if n not in spec.read_only and n not in write_only
                        and prior.get(n) != planned.get(n)]
             if replace:
                 response.requires_replace.extend(
                     tf.AttributePath(steps=[tf.AttributePath.Step(attribute_name=n)]) for n in replace)
                 for name in names:
-                    if name in spec.read_only or name in spec.provider_computed:
+                    if provider_sets(name):
                         unknown.mark(planned, name)
             elif changed:
                 for name in names:
                     if name in spec.read_only:
                         planned[name] = prior.get(name)
                 for name in spec.provider_computed:
-                    unknown.mark(planned, name)  # recomputed on every write
+                    if provider_sets(name):
+                        unknown.mark(planned, name)  # recomputed on every write
             else:
                 planned = {n: prior.get(n) for n in names}  # no-op: exactly the prior state
-                for name in spec.write_only:
+                for name in write_only:
                     planned[name] = None
         response.planned_state.CopyFrom(self._out(planned, t, wire))
         response.planned_private = unknown.private()
@@ -541,23 +630,37 @@ class Provider(tf_grpc.ProviderServicer):
                 self._not_configured() if spec else _diag("Invalid: UnknownResourceType", request.type_name)])
         t = self._resource_types[request.type_name]
         wire = self._wire(request.planned_state, request.config, request.prior_state)
-        prior = from_dv(request.prior_state, t)
-        planned = _known(from_dv(request.planned_state, t))  # planned unknowns are what apply fills in
-        config = from_dv(request.config, t) or {}
+        prior = cty.plain(from_dv(request.prior_state, t))
+        typed_plan = from_dv(request.planned_state, t)  # with the wire types of dynamic values
+        planned = _known(cty.plain(typed_plan))  # planned unknowns are what apply fills in
+        config = cty.plain(from_dv(request.config, t)) or {}
         try:
             if planned is None:
                 self._delete(spec, instance, prior)
                 return tf.ApplyResourceChange.Response(new_state=self._out(None, t, wire))
             if not prior:
-                return self._create(spec, instance, planned, config, wire)
-            return self._update(spec, instance, prior, planned, config, wire)
+                return self._retyped(self._create(spec, instance, planned, config, wire), typed_plan, t, wire)
+            return self._retyped(self._update(spec, instance, prior, planned, config, wire), typed_plan, t, wire)
         except CloudError as exc:
             return tf.ApplyResourceChange.Response(new_state=request.prior_state, diagnostics=[_cloud_diag(exc)])
 
+    def _retyped(self, response: Any, like: Any, t: cty.Type, wire: str) -> Any:
+        """``response.new_state`` with the wire types ``like`` (the plan) gave
+        its dynamic values, where the cloud answered the same value: built
+        from the cloud's plain JSON, a ``list(string)`` would come back as a
+        tuple and Terraform refuse it. JSON (the contract kit's dialect) has no types."""
+        if wire != MSGPACK or not response.new_state.msgpack:
+            return response
+        state = from_dv(response.new_state, t)
+        response.new_state.CopyFrom(self._out(cty.retype(state, like), t, wire))
+        return response
+
     def _writable(self, spec: TypeSpec, values: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-        """What to send: settable attributes; write-only ones come from config."""
-        out = {k: v for k, v in values.items() if k not in spec.read_only and v is not None}
-        for name in spec.write_only:
+        """What to send: settable attributes without their provider-assigned
+        parts; write-only ones come from config."""
+        out = strip_paths({k: v for k, v in values.items() if k not in spec.read_only and v is not None},
+                          spec.nested_read_only)
+        for name in _write_only(spec):
             if config.get(name) is not None:
                 out[name] = config[name]
             else:
@@ -585,33 +688,52 @@ class Provider(tf_grpc.ProviderServicer):
             create_props = dict(props)
         if tags and spec.tag_on_create:
             create_props[spec.tag_property] = tags
-        done = self._settle(self._call("create", instance=instance, type=spec.name, properties=create_props))
+        try:
+            done = self._settle(self._call("create", instance=instance, type=spec.name, properties=create_props),
+                                spec, "create")
+        except _LroTimeout as exc:
+            if not exc.identifier:
+                raise
+            # The object exists (or will): keep it in state, tainted by Terraform,
+            # instead of orphaning it outside state with a null new_state.
+            return self._orphan_guard(spec, instance, exc, wire)
         generated = done.get("generated") or {}
         identifier = done["identifier"]
         try:  # the object exists now: a later failure leaves it in state, tainted by Terraform
             if tags and not spec.tag_on_create:
                 if spec.steps:
                     self._settle(self._call("update", instance=instance, type=spec.name, identifier=identifier,
-                                            properties={spec.tag_property: tags}, step="tags"))
+                                            properties={spec.tag_property: tags}, step="tags"), spec)
                 else:
                     self._settle(self._call("tag", instance=instance, type=spec.name, identifier=identifier,
-                                            tags=tags_list(tag_map(tags))))
+                                            tags=tags_list(tag_map(tags))), spec)
             for step in steps:
                 covers = [str(p[0]) for p in step.get("covers", [])]
                 if any(props.get(k) is not None for k in covers):
                     self._settle(self._call("update", instance=instance, type=spec.name, identifier=identifier,
-                                            properties={k: props.get(k) for k in covers}, step=step["name"]))
+                                            properties={k: props.get(k) for k in covers}, step=step["name"]), spec)
         except CloudError as exc:
             view = self._call("read", instance=instance, type=spec.name, identifier=identifier)
             return self._respond(spec, view, generated, wire, [_cloud_diag(exc)])
         view = self._call("read", instance=instance, type=spec.name, identifier=identifier)
         return self._respond(spec, view, generated, wire)
 
+    def _orphan_guard(self, spec, instance, exc: _LroTimeout, wire: str) -> tf.ApplyResourceChange.Response:
+        """A create past its timeout: the state Terraform keeps — the object as
+        read now, or only its identifier when it cannot be read yet."""
+        try:
+            view = self._call("read", instance=instance, type=spec.name, identifier=exc.identifier)
+        except CloudError:
+            view = {"properties": dict(exc.identifier)}
+        return self._respond(spec, view, None, wire, [_cloud_diag(exc)])
+
     def _update(self, spec, instance, prior, planned, config, wire) -> tf.ApplyResourceChange.Response:
         identifier = {k: prior.get(k) for k in spec.primary}
         names = list(spec.entry.get("schema", {}).get("properties", {}))
+        write_only = _write_only(spec)
         changed = {n for n in names if n not in spec.read_only and prior.get(n) != planned.get(n)}
-        changed |= {n for n in spec.write_only if config.get(n) is not None}
+        changed |= {n for n in write_only if config.get(n) is not None}
+        sendable = self._writable(spec, planned, config)  # what the cloud takes, provider-assigned parts out
         tag = spec.tag_property
         if spec.steps:
             for step in spec.steps:
@@ -620,15 +742,14 @@ class Provider(tf_grpc.ProviderServicer):
                 covers = [str(p[0]) for p in step.get("covers", [])]
                 if changed & set(covers):
                     self._settle(self._call("update", instance=instance, type=spec.name, identifier=identifier,
-                                            properties={k: planned.get(k) for k in covers}, step=step["name"]))
+                                            properties={k: sendable.get(k) for k in covers}, step=step["name"]), spec)
         else:
-            props = {n: planned.get(n) for n in changed if n != tag and n not in spec.write_only}
-            props.update({n: config[n] for n in spec.write_only if config.get(n) is not None})
+            props = {n: sendable.get(n) for n in changed if n != tag}
             if tag and tag in changed and spec.tag_api == "inline":
                 props[tag] = planned.get(tag) or []
             if props:
                 self._settle(self._call("update", instance=instance, type=spec.name, identifier=identifier,
-                                        properties=props))
+                                        properties=props), spec)
             if tag and tag in changed and spec.tag_api != "inline":
                 before = tag_map(prior.get(tag))
                 after = tag_map(planned.get(tag))
@@ -636,10 +757,10 @@ class Provider(tf_grpc.ProviderServicer):
                 changed_tags = [{"Key": k, "Value": v} for k, v in sorted(after.items()) if before.get(k) != v]
                 if dropped:
                     self._settle(self._call("untag", instance=instance, type=spec.name, identifier=identifier,
-                                            keys=dropped))
+                                            keys=dropped), spec)
                 if changed_tags:
                     self._settle(self._call("tag", instance=instance, type=spec.name, identifier=identifier,
-                                            tags=changed_tags))
+                                            tags=changed_tags), spec)
         view = self._call("read", instance=instance, type=spec.name, identifier=identifier)
         return self._respond(spec, view, prior, wire)
 
@@ -648,7 +769,8 @@ class Provider(tf_grpc.ProviderServicer):
             return
         identifier = {k: prior.get(k) for k in spec.primary}
         try:
-            self._settle(self._call("delete", instance=instance, type=spec.name, identifier=identifier))
+            self._settle(self._call("delete", instance=instance, type=spec.name, identifier=identifier), spec,
+                         "delete")
         except CloudError as exc:
             if exc.error_class != "NotFound":  # already gone is success for a delete
                 raise

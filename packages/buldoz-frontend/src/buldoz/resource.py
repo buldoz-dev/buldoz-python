@@ -9,7 +9,9 @@ construction too, so errors point at the user's line.
 
 from __future__ import annotations
 
+import copy
 import difflib
+import functools
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -17,7 +19,7 @@ from typing import Any
 from ._program import BuldozError, arm, program
 from .options import Alias, CustomTimeouts, ResourceOptions
 from .origin import node_origin
-from .output import Output, is_sensitive, to_ir
+from .output import Marks, Output, to_ir
 
 __all__ = ["Provider", "Resource", "address_segment"]
 
@@ -205,6 +207,42 @@ class _TypeInfo:
             path.append(name)
         return path
 
+    def mark_path(self, path: tuple | list) -> list[Any]:
+        """A sensitive part's ``to_ir`` path (registry top-level name, then the
+        program's keys) as a ``sensitive_paths`` entry: snake keys mapped to
+        registry names, cut where the schema stops describing it (the engine
+        accepts any rest below a free-form object, and nothing below an
+        undeclared key), so the mark covers at least the part."""
+        out: list[Any] = [path[0]]
+        schema = self.resolve(self.schema.get("properties", {}).get(path[0], {}))
+        for part in path[1:]:
+            if isinstance(part, int):
+                items = schema.get("items")
+                if items is None:
+                    if _free_form(schema):
+                        out.append(part)
+                        schema = {}
+                        continue
+                    break
+                out.append(part)
+                schema = self.resolve(items)
+                continue
+            declared = schema.get("properties")
+            if declared is None:
+                if _free_form(schema):
+                    out.append(part)
+                    schema = {}
+                    continue
+                break
+            name = self.child_name(out, part)
+            if name is None and part in declared:
+                name = part
+            if name is None or name not in declared:
+                break
+            out.append(name)
+            schema = self.resolve(declared[name])
+        return out
+
     def schema_at(self, path: list[Any]) -> dict[str, Any]:
         schema = self.resolve(self.schema)
         for part in path:
@@ -215,9 +253,38 @@ class _TypeInfo:
         return schema
 
 
+def _free_form(schema: Any) -> bool:
+    """Same rule as the engine's sensitive/lifecycle path check (resolve.py)."""
+    if not isinstance(schema, Mapping):
+        return True
+    kind = schema.get("type")
+    return kind in (None, "object", "array") or (isinstance(kind, list) and ("object" in kind or "array" in kind))
+
+
 def _suggest(word: str, candidates: list[str]) -> str:
     match = difflib.get_close_matches(word, candidates, n=1, cutoff=0.6)
     return f"; did you mean {match[0]!r}?" if match else ""
+
+
+@functools.lru_cache(maxsize=4096)
+def _pattern(pattern: str) -> Any:
+    """A matcher for a registry ``pattern``, or None to skip the check.
+
+    Registry patterns are ECMA-262 (JSON Schema); Python's ``re`` reads most
+    of them. The others (``\\p{L}``, a mid-pattern ``(?i)``, ``*{1,1000}``…,
+    92 top-level properties of the AWS bundle) are not checked here: this is
+    an early, best-effort literal check and the provider still validates, so
+    a pattern read differently (or wrongly, for the invalid ones) must not
+    refuse a good value."""
+    try:
+        return re.compile(pattern).search
+    except (re.error, OverflowError, RecursionError):
+        return None
+
+
+def _pattern_matches(pattern: str, value: str) -> bool | None:
+    matcher = _pattern(pattern)
+    return None if matcher is None else bool(matcher(value))
 
 
 def _check_literal(info: _TypeInfo, schema: dict[str, Any], value: Any, path: list[Any], origin: Any) -> None:
@@ -242,7 +309,7 @@ def _check_literal(info: _TypeInfo, schema: dict[str, Any], value: Any, path: li
     if "enum" in schema and value not in schema["enum"]:
         raise BuldozError(f"{info.type_name}: {where} must be one of {schema['enum']}, got {value!r}", origin)
     if isinstance(value, str) and not (START in value or END in value):
-        if "pattern" in schema and not re.search(schema["pattern"], value):
+        if "pattern" in schema and _pattern_matches(schema["pattern"], value) is False:
             raise BuldozError(f"{info.type_name}: {where} {value!r} does not match {schema['pattern']}", origin)
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise BuldozError(f"{info.type_name}: {where} is longer than {schema['maxLength']}", origin)
@@ -315,10 +382,12 @@ class Resource:
             raise BuldozError("opts must be a ResourceOptions", origin)
         opts = opts or ResourceOptions()
 
-        from .components import components_of, parent_of, providers_of
+        from .components import components_of, inherited_options, parent_of, providers_of
 
         segment = address_segment(resource_name, key, origin)
         parent = parent_of(opts)
+        inherited = inherited_options(parent)  # protect, retain_on_delete, depends_on, aliases (12 § B5)
+        opts = _inherit(opts, inherited)
         prefix = _prefix_of(parent)
         chain = components_of(parent)
         if chain:
@@ -333,11 +402,13 @@ class Resource:
             )
         self._name, self._key, self._address, self._origin = resource_name, key, address, origin
 
+        # None means "not set", as in Pulumi: the property is left out (and a
+        # naming property gets its autoname), whichever way it is passed.
         given: dict[str, Any] = {}
         if args is not None:
-            given.update(args if isinstance(args, Mapping) else {k: v for k, v in vars(args).items()
-                                                                 if v is not None})
+            given.update(args if isinstance(args, Mapping) else vars(args))
         given.update(props)
+        given = {k: v for k, v in given.items() if v is not None}
 
         provider = opts.provider
         if provider is None:
@@ -364,17 +435,22 @@ class Resource:
             if name == info.tag_property:
                 tags = value
                 continue
-            if is_sensitive(value):
-                sensitive_paths.append([name])
-            properties[name] = _convert(info, to_ir(value, (name,)), [name], origin)
+            marks: Marks = []
+            properties[name] = _convert(info, to_ir(value, (name,), marks), [name], origin)
+            sensitive_paths += [info.mark_path(path) for path, _ in marks]
 
         if info.tag_property:
-            merged = _merge_tags(provider.default_tags, tags, origin)
+            tag_marks: Marks = []
+            merged = _merge_tags(provider.default_tags, tags, origin, tag_marks)
             if merged:
-                properties[info.tag_property] = (
-                    [{"Key": k, "Value": v} for k, v in sorted(merged.items())]
-                    if info.tag_format == "list_kv" else dict(sorted(merged.items()))
-                )
+                keys = sorted(merged)
+                if info.tag_format == "list_kv":
+                    properties[info.tag_property] = [{"Key": k, "Value": merged[k]} for k in keys]
+                    tag_paths = [[info.tag_property, keys.index(p[1]), "Value"] for p, _ in tag_marks]
+                else:
+                    properties[info.tag_property] = {k: merged[k] for k in keys}
+                    tag_paths = [[info.tag_property, p[1]] for p, _ in tag_marks]
+                sensitive_paths += [info.mark_path(p) for p in tag_paths]
         elif tags is not None:
             raise BuldozError(f"{info.type_name} has no tags", origin)
 
@@ -400,6 +476,10 @@ class Resource:
         if lifecycle:
             node["lifecycle"] = lifecycle
         aliases = _aliases(opts.aliases, resource_name, key, prefix, origin)
+        for stack, previous in inherited["alias_prefixes"]:  # the parent component's previous prefixes
+            alias = {"address": f"{previous}/{segment}", **({"stack": stack} if stack is not None else {})}
+            if alias not in aliases:
+                aliases.append(alias)
         aliases += _implicit_aliases(address, aliases)
         if aliases:
             node["aliases"] = aliases
@@ -408,7 +488,7 @@ class Resource:
         for snake in opts.additional_secret_outputs:
             sensitive_paths.append(info.snake_path(snake, origin))
         if sensitive_paths:
-            node["sensitive_paths"] = sorted(sensitive_paths, key=str)
+            node["sensitive_paths"] = _minimal_paths(sensitive_paths)
         if sinks:
             node["sinks"] = {".".join(map(str, info.snake_path(k, origin))): uri for k, uri in sorted(sinks.items())}
         self._node = node
@@ -447,6 +527,20 @@ class Resource:
 
     def __repr__(self) -> str:
         return f"<{self._info.type_name} {self._address}>"
+
+
+def _inherit(opts: ResourceOptions, inherited: dict[str, Any]) -> ResourceOptions:
+    """``opts`` with the parent component's protect / retain_on_delete (when
+    unset) and depends_on (added), as Pulumi children inherit them."""
+    if inherited["protect"] is None and inherited["retain_on_delete"] is None and not inherited["depends_on"]:
+        return opts
+    out = copy.copy(opts)
+    if out.protect is None:
+        out.protect = inherited["protect"]
+    if out.retain_on_delete is None:
+        out.retain_on_delete = inherited["retain_on_delete"]
+    out.depends_on = [*inherited["depends_on"], *opts.depends_on]
+    return out
 
 
 def _autonamed(info: _TypeInfo) -> set[str]:
@@ -491,7 +585,17 @@ def _prefix_of(parent: Any) -> str:
     return prefix or ""
 
 
-def _merge_tags(defaults: Mapping[str, Any], given: Any, origin: Any) -> dict[str, Any]:
+def _minimal_paths(paths: list[list[Any]]) -> list[list[Any]]:
+    """Sorted, without duplicates and without paths below another one."""
+    unique = sorted({tuple(p) for p in paths}, key=lambda p: (len(p), str(p)))
+    kept: list[tuple] = []
+    for path in unique:
+        if not any(path[:len(k)] == k for k in kept):
+            kept.append(path)
+    return sorted((list(p) for p in kept), key=str)
+
+
+def _merge_tags(defaults: Mapping[str, Any], given: Any, origin: Any, marks: Marks | None = None) -> dict[str, Any]:
     tags: dict[str, Any] = dict(defaults or {})
     if isinstance(given, Mapping):
         tags.update(given)
@@ -510,7 +614,7 @@ def _merge_tags(defaults: Mapping[str, Any], given: Any, origin: Any) -> dict[st
             raise BuldozError(
                 f"tag key {k!r}: buldoz: / buldoz- tags are ownership markers managed by the engine (03)", origin
             )
-    return {k: to_ir(v, ("Tags", k)) for k, v in tags.items()}
+    return {k: to_ir(v, ("Tags", k), marks) for k, v in tags.items()}
 
 
 def _lifecycle(info: _TypeInfo, opts: ResourceOptions, origin: Any) -> dict[str, Any]:
@@ -524,7 +628,12 @@ def _lifecycle(info: _TypeInfo, opts: ResourceOptions, origin: Any) -> dict[str,
     if opts.replace_on_changes:
         out["replace_on_paths"] = [info.snake_path(p, origin) for p in opts.replace_on_changes]
     if opts.replacement_trigger is not None:
-        out["replace_on"] = [to_ir(opts.replacement_trigger, ("lifecycle", "replace_on"))]
+        marks: Marks = []
+        out["replace_on"] = [to_ir(opts.replacement_trigger, ("lifecycle", "replace_on"), marks)]
+        if any(literal for _, literal in marks):
+            # lifecycle values have no sensitive_paths: the plaintext would sit unmarked in the IR (15)
+            raise BuldozError("replacement_trigger holds a sensitive value: use a secret_ref(...), a resource "
+                              "attribute, or nonsensitive(...) of a digest of it", origin)
     if opts.delete_before_replace:
         out["create_before_destroy"] = False
     if opts.depends_on:

@@ -33,6 +33,8 @@ def bundle(tmp_path):
         _entry("aws:AWS::Lambda::Function", {"Name": "name", "Key": "key_", "Lambda": "lambda_"}),
         _entry("aws:AWS::S3::Bucket", {"Name": "name"}, description='Ends with a backslash \\ and """quotes'),
         _entry("aws:AWS::Route53Resolver::Rule", {"Name": "name"}, description=""),
+        _entry("aws:AWS::S3::AccessPoint", {"Name": "name"}, description='Ends with a "quote"'),
+        _entry("aws:AWS::S3::BucketPolicy", {"Name": "name"}, description="nul \x00, bell \x07, \\x41 and \u2028x"),
     ]
     write_bundle(tmp_path / "bundle", ns="aws", version="0", entries=entries)
     return tmp_path / "bundle"
@@ -91,6 +93,12 @@ def test_stubs_compile_for_keyword_services_and_odd_descriptions(tmp_path, bundl
     assert names == ["__init__.pyi", "lambda_.pyi", "route53resolver.pyi", "s3.pyi"]
     for file in written:
         ast.parse(file.read_text("utf-8"), filename=str(file))
+    docs = {node.name: ast.get_docstring(node, clean=False)
+            for node in ast.parse((tmp_path / "typings" / "buldoz" / "providers" / "aws" / "s3.pyi").read_text())
+            .body if isinstance(node, ast.ClassDef)}
+    assert docs["AccessPoint"] == 'Ends with a "quote"'
+    assert docs["Bucket"] == 'Ends with a backslash \\ and """quotes'
+    assert docs["BucketPolicy"] == "nul \x00, bell \x07, \\x41 and "  # first line: U+2028 ends it
     lam = (tmp_path / "typings" / "buldoz" / "providers" / "aws" / "lambda_.pyi").read_text()
     assert "key_: Any = ..." in lam and "lambda_: Any = ..." in lam
     assert "from . import lambda_ as lambda_" in (tmp_path / "typings" / "buldoz" / "providers" / "aws"
