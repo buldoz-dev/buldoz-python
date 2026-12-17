@@ -2,9 +2,18 @@
 
 A component contributes one address segment (its name) to its children and
 has no IR node of its own; its type is kept in each child's
-``origin.components`` for display. ``ResourceOptions(providers=…)`` on a
-component (or ``provider=``) applies to its children, recursively, unless a
-child names its own provider.
+``origin.components`` for display. As in Pulumi, a component's options reach
+its children, recursively, unless a child sets its own:
+
+- ``providers=`` / ``provider=``: the backend of children of that namespace;
+- ``protect``, ``retain_on_delete``: the children's lifecycle flags;
+- ``depends_on``: added to every child's dependencies;
+- ``aliases``: every child gets the matching alias (the component's previous
+  prefix with the child's segment), so renaming a component moves its
+  children instead of replacing them.
+
+Options that only make sense on a node (``ignore_changes``, ``import_``,
+``custom_timeouts``…) are refused on a component.
 """
 
 from __future__ import annotations
@@ -19,22 +28,36 @@ from .origin import node_origin
 
 __all__ = ["ComponentResource", "group", "moved_from_aliases", "parent_of", "providers_of", "components_of"]
 
+# Options of a node with no meaning on a component (it has no node).
+_NODE_ONLY = ("ignore_changes", "replace_on_changes", "replacement_trigger", "delete_before_replace",
+              "custom_timeouts", "import_", "additional_secret_outputs")
+
 
 class ComponentResource:
     """A group of resources with a type and a name, as in Pulumi."""
 
     def __init__(self, t: str, name: str, props: Any = None, opts: ResourceOptions | None = None,
                  remote: bool = False):
-        from .resource import _check_no_token, address_segment
-
         origin = node_origin()
         if remote:
             raise BuldozError("remote components are not supported (12 § B9)", origin)
         if not isinstance(t, str) or not t:
             raise BuldozError("ComponentResource needs a type string, e.g. 'acme:index:Network'", origin)
+        self._declare(t, name, None, opts, origin)
+
+    def _declare(self, t: str, name: str, key: str | None, opts: ResourceOptions | None, origin: Any) -> None:
+        from .resource import Resource, _check_no_token, address_segment
+
         _check_no_token(name, "a component name", origin)
-        segment = address_segment(name, None, origin)
+        _check_no_token(key, "a component key", origin)
+        segment = address_segment(name, key, origin)
         opts = opts or ResourceOptions()
+        if not isinstance(opts, ResourceOptions):
+            raise BuldozError("opts must be a ResourceOptions", origin)
+        for option in _NODE_ONLY:
+            if getattr(opts, option) not in (None, [], False):
+                raise BuldozError(f"ResourceOptions({option}=…) has no effect on a component (it has no node of "
+                                  "its own): set it on the resources inside", origin)
         parent = opts.parent if opts.parent is not None else current_group()
         prefix = getattr(parent, "_address_prefix", "") if parent is not None else ""
         self._type, self._name, self._origin = t, name, origin
@@ -42,6 +65,15 @@ class ComponentResource:
         self._address_prefix = f"{prefix}/{segment}" if prefix else segment
         self._providers: dict[str, Any] = dict(providers_of(parent))
         self._providers.update(_providers_option(opts, origin))
+        inherited = inherited_options(parent)
+        self._protect = opts.protect if opts.protect is not None else inherited["protect"]
+        self._retain_on_delete = (opts.retain_on_delete if opts.retain_on_delete is not None
+                                  else inherited["retain_on_delete"])
+        for dep in opts.depends_on:
+            if not isinstance(dep, Resource):
+                raise BuldozError("depends_on takes resources", origin)
+        self._depends_on = [*inherited["depends_on"], *opts.depends_on]
+        self._alias_prefixes = _alias_prefixes(self, name, key, segment, opts.aliases, parent, origin)
         state = program()
         if self._address_prefix in state.components:
             first = state.components[self._address_prefix]._origin
@@ -68,19 +100,49 @@ class _Group(ComponentResource):
 
     def __init__(self, name: str, key: str | None, opts: ResourceOptions | None, moved_from: Any = None):
         from .options import Stack
-        from .resource import address_segment
 
         origin = node_origin()
         if moved_from is not None and not isinstance(moved_from, Stack):
             raise BuldozError("group(moved_from=) takes Stack(name, prefix)", origin)
         self._moved_from = moved_from
-        segment = address_segment(name, key, origin)
-        super().__init__("buldoz:index:Group", name, None, opts)
-        prefix = getattr(self._parent, "_address_prefix", "") if self._parent is not None else ""
-        state = program()
-        state.components.pop(self._address_prefix, None)
-        self._address_prefix = f"{prefix}/{segment}" if prefix else segment
-        state.components[self._address_prefix] = self
+        self._declare("buldoz:index:Group", name, key, opts, origin)
+
+
+def inherited_options(parent: Any) -> dict[str, Any]:
+    """What a component passes to its children (see the module docstring)."""
+    if not isinstance(parent, ComponentResource):
+        return {"protect": None, "retain_on_delete": None, "depends_on": [], "alias_prefixes": []}
+    return {"protect": parent._protect, "retain_on_delete": parent._retain_on_delete,
+            "depends_on": list(parent._depends_on), "alias_prefixes": list(parent._alias_prefixes)}
+
+
+def _alias_prefixes(component: ComponentResource, name: str, key: str | None, segment: str, aliases: list[Any],
+                    parent: Any, origin: Any) -> list[tuple[str | None, str]]:
+    """The previous prefixes of a component, ``(stack, prefix)``: its own
+    aliases, and its segment under each previous prefix of its parent."""
+    from .options import Alias
+    from .resource import address_segment
+
+    prefix = getattr(parent, "_address_prefix", "") if parent is not None else ""
+    out: list[tuple[str | None, str]] = []
+    for stack, previous in inherited_options(parent)["alias_prefixes"]:
+        out.append((stack, f"{previous}/{segment}"))
+    for alias in aliases:
+        if isinstance(alias, str):
+            out.append((None, alias.strip("/")))
+            continue
+        if not isinstance(alias, Alias):
+            raise BuldozError("aliases take Alias(...) or address strings", origin)
+        alias_prefix = getattr(alias.parent, "_address_prefix", "") if alias.parent is not None else prefix
+        old = address_segment(alias.name or name, alias.key if alias.key is not None else key, origin)
+        out.append((alias.stack, f"{alias_prefix}/{old}" if alias_prefix else old))
+    seen = {(None, component._address_prefix)}
+    unique = []
+    for entry in out:
+        if entry not in seen:
+            seen.add(entry)
+            unique.append(entry)
+    return unique
 
 
 @contextlib.contextmanager

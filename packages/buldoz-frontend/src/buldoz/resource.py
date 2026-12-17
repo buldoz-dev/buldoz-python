@@ -9,6 +9,7 @@ construction too, so errors point at the user's line.
 
 from __future__ import annotations
 
+import copy
 import difflib
 import functools
 import re
@@ -381,10 +382,12 @@ class Resource:
             raise BuldozError("opts must be a ResourceOptions", origin)
         opts = opts or ResourceOptions()
 
-        from .components import components_of, parent_of, providers_of
+        from .components import components_of, inherited_options, parent_of, providers_of
 
         segment = address_segment(resource_name, key, origin)
         parent = parent_of(opts)
+        inherited = inherited_options(parent)  # protect, retain_on_delete, depends_on, aliases (12 § B5)
+        opts = _inherit(opts, inherited)
         prefix = _prefix_of(parent)
         chain = components_of(parent)
         if chain:
@@ -473,6 +476,10 @@ class Resource:
         if lifecycle:
             node["lifecycle"] = lifecycle
         aliases = _aliases(opts.aliases, resource_name, key, prefix, origin)
+        for stack, previous in inherited["alias_prefixes"]:  # the parent component's previous prefixes
+            alias = {"address": f"{previous}/{segment}", **({"stack": stack} if stack is not None else {})}
+            if alias not in aliases:
+                aliases.append(alias)
         aliases += _implicit_aliases(address, aliases)
         if aliases:
             node["aliases"] = aliases
@@ -520,6 +527,20 @@ class Resource:
 
     def __repr__(self) -> str:
         return f"<{self._info.type_name} {self._address}>"
+
+
+def _inherit(opts: ResourceOptions, inherited: dict[str, Any]) -> ResourceOptions:
+    """``opts`` with the parent component's protect / retain_on_delete (when
+    unset) and depends_on (added), as Pulumi children inherit them."""
+    if inherited["protect"] is None and inherited["retain_on_delete"] is None and not inherited["depends_on"]:
+        return opts
+    out = copy.copy(opts)
+    if out.protect is None:
+        out.protect = inherited["protect"]
+    if out.retain_on_delete is None:
+        out.retain_on_delete = inherited["retain_on_delete"]
+    out.depends_on = [*inherited["depends_on"], *opts.depends_on]
+    return out
 
 
 def _autonamed(info: _TypeInfo) -> set[str]:
