@@ -140,15 +140,21 @@ def _normalize_version(doc: dict[str, Any]) -> tuple[dict[str, Any], list[Diagno
 
 def _strip_unknown(instance: Any, schema: dict[str, Any], root: dict[str, Any]) -> Any:
     """Remove object members a closed schema object does not declare.
-    Values (``$defs/value``) carry no ``properties`` and are left untouched."""
-    while "$ref" in schema:
-        ref = schema["$ref"]
-        if not ref.startswith("#/"):
-            return instance
-        node: Any = root
-        for part in ref[2:].split("/"):
-            node = node[part]
-        schema = node
+
+    Inside a ``oneOf``/``anyOf`` the branch the instance stands for (its JSON
+    type, the members it must or must not have, its ``const`` members such as
+    a tagged value's ``$t``) is followed, so a newer minor's field inside a
+    ``ref`` or an ``interp`` part is dropped too. Map values (``$defs/value``
+    objects without ``$t``) and ``lit`` contents are user data: never stripped."""
+    schema = _deref(schema, root)
+    if schema is None:
+        return instance
+    for keyword in ("oneOf", "anyOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list):
+            branch = _branch_for(instance, branches, root)
+            if branch is not None:
+                instance = _strip_unknown(instance, branch, root)
     if isinstance(instance, dict):
         props = schema.get("properties")
         if isinstance(props, dict):
@@ -165,6 +171,63 @@ def _strip_unknown(instance: Any, schema: dict[str, Any], root: dict[str, Any]) 
     elif isinstance(instance, list) and isinstance(schema.get("items"), dict):
         return [_strip_unknown(item, schema["items"], root) for item in instance]
     return instance
+
+
+def _deref(schema: Any, root: dict[str, Any]) -> dict[str, Any] | None:
+    while isinstance(schema, dict) and "$ref" in schema:
+        ref = schema["$ref"]
+        if not ref.startswith("#/"):
+            return None
+        node: Any = root
+        for part in ref[2:].split("/"):
+            node = node[part]
+        schema = node
+    return schema if isinstance(schema, dict) else None
+
+
+_JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None)}
+
+
+def _branch_for(instance: Any, branches: list[Any], root: dict[str, Any]) -> dict[str, Any] | None:
+    """The one branch ``instance`` stands for, judged on its shape only (not on
+    the members a newer minor may add); None when none or several fit."""
+    fits = [b for b in (_deref(b, root) for b in branches) if b is not None and _fits(instance, b, root)]
+    return fits[0] if len(fits) == 1 else None
+
+
+def _fits(instance: Any, schema: dict[str, Any], root: dict[str, Any]) -> bool:
+    kinds = schema.get("type")
+    if kinds is not None:
+        kinds = [kinds] if isinstance(kinds, str) else kinds
+        if not any(_is_type(instance, k) for k in kinds):
+            return False
+    if "const" in schema and instance != schema["const"]:
+        return False
+    if isinstance(instance, dict):
+        if any(key not in instance for key in schema.get("required", [])):
+            return False
+        negated = schema.get("not")
+        if isinstance(negated, dict) and set(negated) == {"required"} and all(k in instance for k in negated["required"]):
+            return False
+        for key, sub in (schema.get("properties") or {}).items():
+            sub = _deref(sub, root)
+            if key in instance and sub is not None and "const" in sub and instance[key] != sub["const"]:
+                return False
+    for keyword in ("oneOf", "anyOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list) and _branch_for(instance, branches, root) is None:
+            return False
+    return True
+
+
+def _is_type(instance: Any, kind: str) -> bool:
+    if kind == "integer":
+        return isinstance(instance, int) and not isinstance(instance, bool)
+    if kind == "number":
+        return isinstance(instance, (int, float)) and not isinstance(instance, bool)
+    expected = _JSON_TYPES.get(kind)
+    return expected is not None and isinstance(instance, expected) and not (
+        expected is not bool and isinstance(instance, bool))
 
 
 # --------------------------------------------------------------------------- shape
