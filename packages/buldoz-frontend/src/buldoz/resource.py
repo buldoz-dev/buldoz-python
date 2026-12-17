@@ -10,6 +10,7 @@ construction too, so errors point at the user's line.
 from __future__ import annotations
 
 import difflib
+import functools
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -264,6 +265,27 @@ def _suggest(word: str, candidates: list[str]) -> str:
     return f"; did you mean {match[0]!r}?" if match else ""
 
 
+@functools.lru_cache(maxsize=4096)
+def _pattern(pattern: str) -> Any:
+    """A matcher for a registry ``pattern``, or None to skip the check.
+
+    Registry patterns are ECMA-262 (JSON Schema); Python's ``re`` reads most
+    of them. The others (``\\p{L}``, a mid-pattern ``(?i)``, ``*{1,1000}``…,
+    92 top-level properties of the AWS bundle) are not checked here: this is
+    an early, best-effort literal check and the provider still validates, so
+    a pattern read differently (or wrongly, for the invalid ones) must not
+    refuse a good value."""
+    try:
+        return re.compile(pattern).search
+    except (re.error, OverflowError, RecursionError):
+        return None
+
+
+def _pattern_matches(pattern: str, value: str) -> bool | None:
+    matcher = _pattern(pattern)
+    return None if matcher is None else bool(matcher(value))
+
+
 def _check_literal(info: _TypeInfo, schema: dict[str, Any], value: Any, path: list[Any], origin: Any) -> None:
     """Literal checks of the schema subset (12 § B2): type, enum, pattern,
     lengths, bounds. Values that are not literals at synth are skipped."""
@@ -286,7 +308,7 @@ def _check_literal(info: _TypeInfo, schema: dict[str, Any], value: Any, path: li
     if "enum" in schema and value not in schema["enum"]:
         raise BuldozError(f"{info.type_name}: {where} must be one of {schema['enum']}, got {value!r}", origin)
     if isinstance(value, str) and not (START in value or END in value):
-        if "pattern" in schema and not re.search(schema["pattern"], value):
+        if "pattern" in schema and _pattern_matches(schema["pattern"], value) is False:
             raise BuldozError(f"{info.type_name}: {where} {value!r} does not match {schema['pattern']}", origin)
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise BuldozError(f"{info.type_name}: {where} is longer than {schema['maxLength']}", origin)
@@ -377,11 +399,13 @@ class Resource:
             )
         self._name, self._key, self._address, self._origin = resource_name, key, address, origin
 
+        # None means "not set", as in Pulumi: the property is left out (and a
+        # naming property gets its autoname), whichever way it is passed.
         given: dict[str, Any] = {}
         if args is not None:
-            given.update(args if isinstance(args, Mapping) else {k: v for k, v in vars(args).items()
-                                                                 if v is not None})
+            given.update(args if isinstance(args, Mapping) else vars(args))
         given.update(props)
+        given = {k: v for k, v in given.items() if v is not None}
 
         provider = opts.provider
         if provider is None:
