@@ -15,6 +15,24 @@ long in its driver's ``lag_s``; the checks that search for an object just
 created (by owner tags, ``ListResource``) then ask again for that long before
 concluding. Reads by identifier are never waited for.
 
+Throttling: the kit calls the provider as the engine does, so a throttled
+answer (extension: an ``Error`` of class ``THROTTLED``, a ``Partial`` observe
+page; plain: an error diagnostic the engine classifies as throttling) is asked
+again after its ``retry_after`` (else a growing pause) for up to
+``THROTTLE_BUDGET_S`` (05 § Error taxonomy; real AWS throttled the kit's SQS
+calls, M4 night of 12-17), except a plain ``ApplyResourceChange`` (no client
+token: asked again, a create may happen twice). The checks of injected error
+classes see every answer as it comes (``as_is()``).
+
+Cleanup: every check deletes what it created, pass or fail (``finally``):
+each kit records the objects its creates made (``apply``) and forgets those
+its deletes removed; ``cleanup()`` deletes the rest, newest first. A delete
+that fails there is a ``KitCleanupWarning``, not a failed check: the objects
+carry the driver's ownership markers, so a sweep finds them (buldoz-aws
+nightly). Each check's stacks are its own (``_stack``: a fixed stack such as
+``kit-import``, reused night after night on a real account, made conflicts no
+rebuild resolves).
+
 Plain mode (05 § Operation mapping, fallback column): ``PLAIN_CHECKS`` with
 ``PlainKit`` exercise the tfplugin6 surface every Terraform provider serves,
 as a plain Terraform tool would use it. The driver then also implements
@@ -25,11 +43,14 @@ values like Terraform does (real cty unknowns in plans); the default
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
 import re
 import time
 import uuid
-from collections.abc import Callable
+import warnings
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -39,7 +60,8 @@ from .gen.buldoz.v1 import extension_pb2_grpc as pb_grpc
 from .gen.tfplugin6 import tfplugin6_pb2 as tf
 from .gen.tfplugin6 import tfplugin6_pb2_grpc as tf_grpc
 
-__all__ = ["CHECKS", "PLAIN_CHECKS", "ContractViolation", "Driver", "Kit", "PlainDriver", "PlainKit", "Sample"]
+__all__ = ["CHECKS", "PLAIN_CHECKS", "ContractViolation", "Driver", "Kit", "KitCleanupWarning", "PlainDriver",
+           "PlainKit", "Sample"]
 
 HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 TAXONOMY = {
@@ -50,13 +72,122 @@ TAXONOMY = {
 }
 
 
+THROTTLE_BUDGET_S = 60.0  # how long one call is asked again while the provider throttles
+# throttling diagnostics, as the engine's default plain-provider table classifies them (05 § Errors in fallback)
+_THROTTLED_DIAGNOSTIC = re.compile(r"(?i)throttl|rate exceeded|too many requests|RequestLimitExceeded|SlowDown")
+
+
 class ContractViolation(AssertionError):
     pass
+
+
+class KitCleanupWarning(UserWarning):
+    """A check could not delete an object it created (its markers stay: a sweep finds it)."""
+
+
+def _stack(name: str) -> str:
+    """A stack of this check alone: ``name`` + a random suffix."""
+    return f"{name}-{uuid.uuid4().hex[:6]}"
+
+
+def _cleaning(check: Callable[[Any], None]) -> Callable[[Any], None]:
+    """``check``, then ``kit.cleanup()`` whatever happened."""
+    @functools.wraps(check)
+    def run(kit: Any) -> None:
+        try:
+            check(kit)
+        finally:
+            kit.cleanup()
+
+    return run
 
 
 def require(condition: Any, message: str) -> None:
     if not condition:
         raise ContractViolation(message)
+
+
+def _throttled_error(message: Any) -> float | None:
+    """Extension answer: the ``retry_after`` of a ``THROTTLED`` error (0.0 when
+    it gives none), else None."""
+    error = None
+    if "result" in message.DESCRIPTOR.oneofs_by_name:
+        kind = message.WhichOneof("result")
+        if kind == "error":
+            error = message.error
+        elif kind == "partial":  # an observe page that failed
+            error = message.partial.error
+    elif "error" in message.DESCRIPTOR.fields_by_name and message.HasField("error"):
+        error = message.error
+    if error is None or getattr(error, "class") != pb.Error.THROTTLED:
+        return None
+    return error.retry_after.ToTimedelta().total_seconds() if error.HasField("retry_after") else 0.0
+
+
+def _throttled_diagnostic(message: Any) -> float | None:
+    """Plain answer: 0.0 when an error diagnostic is a throttling one (tfplugin6
+    carries no retry_after), else None."""
+    for name in ("diagnostics", "diagnostic"):
+        if name in message.DESCRIPTOR.fields_by_name:
+            for d in getattr(message, name):
+                if d.severity == tf.Diagnostic.ERROR and _THROTTLED_DIAGNOSTIC.search(f"{d.summary} {d.detail}"):
+                    return 0.0
+    return None
+
+
+class _Retrying:
+    """A stub whose calls are made again while the answer is throttled, as the
+    engine's executor does: after the answer's ``retry_after``, else a pause
+    doubling from 0.25 s to 4 s, for up to ``THROTTLE_BUDGET_S``; then the last
+    answer is returned (the check fails on it). A streamed answer comes back as
+    a list. While ``owner.retrying`` is False, and for the ``once`` methods,
+    every answer as it comes."""
+
+    def __init__(self, stub: Any, owner: Any, throttled: Callable[[Any], float | None],
+                 once: frozenset[str] = frozenset()):
+        self._stub = stub
+        self._owner = owner
+        self._throttled = throttled
+        self._once = once
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(self._stub, name)
+        if name in self._once:
+            return method
+
+        def call(request: Any, *args: Any, **kwargs: Any) -> Any:
+            deadline = time.monotonic() + THROTTLE_BUDGET_S
+            pause = 0.25
+            while True:
+                answer = method(request, *args, **kwargs)
+                if not hasattr(answer, "DESCRIPTOR"):  # a stream
+                    answer = list(answer)
+                if not self._owner.retrying:
+                    return answer
+                messages = answer if isinstance(answer, list) else [answer]
+                waits = [w for w in map(self._throttled, messages) if w is not None]
+                now = time.monotonic()
+                if not waits or now >= deadline:
+                    return answer
+                time.sleep(min(max(waits) or pause, deadline - now))
+                pause = min(pause * 2, 4.0)
+
+        return call
+
+
+class _Throttling:
+    """``retrying`` and ``as_is()`` of both kits."""
+
+    retrying = True
+
+    @contextlib.contextmanager
+    def as_is(self) -> Iterator[None]:
+        """Within: throttled answers are not asked again (checks of injected error classes)."""
+        self.retrying = False
+        try:
+            yield
+        finally:
+            self.retrying = True
 
 
 @dataclass
@@ -109,12 +240,13 @@ class PlainDriver(Driver, Protocol):
         ...
 
 
-class Kit:
+class Kit(_Throttling):
     def __init__(self, channel: Any, driver: Driver):
-        self.stub = pb_grpc.ExtensionStub(channel)
+        self.stub = _Retrying(pb_grpc.ExtensionStub(channel), self, _throttled_error)
         self.driver = driver
         self.backend = pb.BackendConfig(backend_id=driver.backend_id, config=_jv(driver.config))
         self._codec: pb.OwnershipCodec | None = None
+        self._made: dict[bytes, tuple[str, Any]] = {}  # identifier JSON -> (type, identifier): to delete
 
     # -- helpers -----------------------------------------------------------------
 
@@ -149,7 +281,37 @@ class Kit:
             request.identifier.CopyFrom(identifier)
         if prior is not None:
             request.prior.CopyFrom(prior)
-        return self.stub.Apply(request)
+        result = self.stub.Apply(request)
+        self._track(op, type_name, request, result)
+        return result
+
+    def _track(self, op: int, type_name: str, request: Any, result: Any) -> None:
+        """Record what a create made (its identifier as soon as known), forget
+        what a delete removed."""
+        kind = result.WhichOneof("result")
+        if op == pb.ApplyRequest.CREATE and kind in ("done", "pending"):
+            identifier = getattr(result, kind).identifier
+            if identifier.json:
+                self._made[identifier.json] = (type_name, pb.JsonValue(json=identifier.json))
+        elif op == pb.ApplyRequest.DELETE and kind == "done":
+            self._made.pop(request.identifier.json, None)
+
+    def cleanup(self) -> None:
+        """Delete what this kit's creates made and its deletes did not remove,
+        newest first; a failure is a ``KitCleanupWarning`` (06: the delete of
+        an object already gone is done, or NOT_FOUND)."""
+        made, self._made = list(self._made.values()), {}
+        for type_name, identifier in reversed(made):
+            try:
+                result = self.apply(pb.ApplyRequest.DELETE, type_name, identifier=identifier)
+                if result.WhichOneof("result") == "error":
+                    if getattr(result.error, "class") != pb.Error.NOT_FOUND:
+                        raise ContractViolation(f"delete: {result.error}")
+                    continue
+                self.settle(type_name, result)
+            except Exception as exc:  # noqa: BLE001 - reported: the object keeps its markers
+                warnings.warn(f"contract kit: {type_name} {identifier.json.decode()} left behind: {exc}",
+                              KitCleanupWarning, stacklevel=2)
 
     def settle(self, type_name: str, result: pb.OperationResult, max_polls: int = 50) -> pb.OperationResult.Done:
         """Follow Pending results with Poll until Done (05 § poll)."""
@@ -214,6 +376,7 @@ def _kinds(responses: list[pb.ObserveBatchResponse], kind: str) -> list[Any]:
 # --------------------------------------------------------------------------- checks
 
 
+@_cleaning
 def check_describe(kit: Kit) -> None:
     d = kit.stub.Describe(pb.DescribeRequest())
     require(d.kind, "describe: empty kind")
@@ -233,6 +396,7 @@ def check_describe(kit: Kit) -> None:
         require(name in d.types, f"describe: op_family names unknown type {name}")
 
 
+@_cleaning
 def check_whoami(kit: Kit) -> None:
     who = kit.stub.WhoAmI(pb.WhoAmIRequest(phase=pb.PHASE_OBSERVE, backend=kit.backend))
     require(not who.HasField("error"), f"whoami: {who.error}")
@@ -241,6 +405,7 @@ def check_whoami(kit: Kit) -> None:
         require(who.identity.get(key) == value, f"whoami: identity[{key}] = {who.identity.get(key)!r}, want {value!r}")
 
 
+@_cleaning
 def check_create_and_observe(kit: Kit) -> None:
     stack = "kit-" + uuid.uuid4().hex[:6]
     sample, done = kit.create("tagged", stack, "net-a")
@@ -261,6 +426,7 @@ def check_create_and_observe(kit: Kit) -> None:
             f"by_owner: ownership markers missing from tags {dict(owned[0].tags)}")
 
 
+@_cleaning
 def check_tag_after_create(kit: Kit) -> None:
     """Types without tag on create get their markers within the same Apply (05 § apply)."""
     stack = "kit-" + uuid.uuid4().hex[:6]
@@ -271,6 +437,7 @@ def check_tag_after_create(kit: Kit) -> None:
     require(all(obs.tags.get(k) == v for k, v in markers.items()), f"late tag: markers missing {dict(obs.tags)}")
 
 
+@_cleaning
 def check_identify_plan(kit: Kit) -> None:
     tagged = kit.sample("tagged")
     r = kit.identify(tagged.type, pb.IdentifyRequest.PLAN, desired=_jv(tagged.desired("x")))
@@ -281,10 +448,11 @@ def check_identify_plan(kit: Kit) -> None:
     r = kit.identify(derived.type, pb.IdentifyRequest.PLAN, desired=_jv(desired))
     require(r.WhichOneof("result") == "found", f"identify plan: derived identity must be found, got {r}")
     done = kit.settle(derived.type, kit.apply(pb.ApplyRequest.CREATE, derived.type, desired=desired,
-                                              tags=kit.markers("kit-plan", "derived"), token=uuid.uuid4().hex))
+                                              tags=kit.markers(_stack("kit-plan"), "derived"), token=uuid.uuid4().hex))
     require(done.pid == r.found.pid, f"identify plan: predicted pid {r.found.pid} != created {done.pid}")
 
 
+@_cleaning
 def check_identify_recover(kit: Kit) -> None:
     stack = "kit-" + uuid.uuid4().hex[:6]
     sample, first = kit.create("tagged", stack, "rec-a")
@@ -307,10 +475,11 @@ def check_identify_recover(kit: Kit) -> None:
     require({c.pid for c in r.ambiguous.candidates} == {first.pid, second.pid}, f"ambiguous candidates: {r}")
 
 
+@_cleaning
 def check_lro(kit: Kit) -> None:
     sample = kit.sample("lro")
     result = kit.apply(pb.ApplyRequest.CREATE, sample.type, desired=sample.desired(uuid.uuid4().hex[:8]),
-                       tags=kit.markers("kit-lro", "slow"), token=uuid.uuid4().hex)
+                       tags=kit.markers(_stack("kit-lro"), "slow"), token=uuid.uuid4().hex)
     require(result.WhichOneof("result") == "pending", f"lro create must be Pending, got {result.WhichOneof('result')}")
     require(result.pending.identifier.json, "Pending must carry the identifier as soon as known (03 § write protocol)")
     done = kit.settle(sample.type, result)
@@ -321,8 +490,9 @@ def check_lro(kit: Kit) -> None:
     require(len(_kinds(results[1], "absent")) == 1, "deleted object must be Absent")
 
 
+@_cleaning
 def check_import(kit: Kit) -> None:
-    sample, done = kit.create("tagged", "kit-import", "imp")
+    sample, done = kit.create("tagged", _stack("kit-import"), "imp")
     r = kit.stub.Import(pb.ImportRequest(phase=pb.PHASE_APPLY, backend=kit.backend, type=sample.type,
                                          identifier=done.identifier))
     require(not r.HasField("error"), f"import: {r.error}")
@@ -330,8 +500,9 @@ def check_import(kit: Kit) -> None:
     require(r.observation.via == pb.Observation.READ, "import: observation via must be READ")
 
 
+@_cleaning
 def check_sensitive_marks(kit: Kit) -> None:
-    sample, done = kit.create("secret", "kit-secret", "sec")
+    sample, done = kit.create("secret", _stack("kit-secret"), "sec")
     require(sample.generated, "secret sample must name its generated attribute")
     props = _from_jv(done.properties.value) or {}
     require(sample.generated in props, f"create Done must return the generated {sample.generated}")
@@ -343,12 +514,14 @@ def check_sensitive_marks(kit: Kit) -> None:
             "a generated secret must not be readable after create")
 
 
+@_cleaning
 def check_update_and_delete(kit: Kit) -> None:
-    sample, done = kit.create("tagged", "kit-upd", "upd")
+    stack = _stack("kit-upd")
+    sample, done = kit.create("tagged", stack, "upd")
     require(sample.update, "tagged sample must define an update")
     desired = {**kit.last_desired, **sample.update}  # same identity, only the update changes
     updated = kit.settle(sample.type, kit.apply(pb.ApplyRequest.UPDATE, sample.type, desired=desired,
-                                                identifier=done.identifier, tags=kit.markers("kit-upd", "upd"),
+                                                identifier=done.identifier, tags=kit.markers(stack, "upd"),
                                                 prior=pb.Prior(applied=done.properties.value, etag=done.etag)))
     props = _from_jv(updated.properties.value) or {}
     for key, value in sample.update.items():
@@ -359,13 +532,15 @@ def check_update_and_delete(kit: Kit) -> None:
     require(len(_kinds(results[1], "absent")) == 1, "deleted object must be Absent")
 
 
+@_cleaning
 def check_error_classes(kit: Kit) -> None:
     """Each failure the driver can inject comes back with its taxonomy class (05 § error taxonomy)."""
     sample = kit.sample("tagged")
     for name in kit.driver.injectable_classes():
         kit.driver.inject("create", sample.type, name)
-        result = kit.apply(pb.ApplyRequest.CREATE, sample.type, desired=sample.desired("err"),
-                           tags=kit.markers("kit-err", "err"), token=uuid.uuid4().hex)
+        with kit.as_is():  # an injected Throttled must come back, not be retried away
+            result = kit.apply(pb.ApplyRequest.CREATE, sample.type, desired=sample.desired("err"),
+                               tags=kit.markers(_stack("kit-err"), "err"), token=uuid.uuid4().hex)
         require(result.WhichOneof("result") == "error", f"{name}: injected failure not reported ({result})")
         got = pb.Error.Class.Name(getattr(result.error, "class"))
         require(got == TAXONOMY[name], f"{name}: provider reported {got}, want {TAXONOMY[name]}")
@@ -403,18 +578,22 @@ def _no_errors(diagnostics: Any, what: str) -> None:
     require(not errors, f"{what}: " + "; ".join(f"{d.summary} ({d.detail})" for d in errors))
 
 
-class PlainKit:
+class PlainKit(_Throttling):
     """Drives the tfplugin6 surface like a plain Terraform tool, in JSON or
-    msgpack ``DynamicValue``s."""
+    msgpack ``DynamicValue``s (throttled answers asked again, as the engine does)."""
 
     def __init__(self, channel: Any, driver: PlainDriver, encoding: str = "json"):
         if encoding not in ("json", "msgpack"):
             raise ValueError(f"encoding must be json or msgpack, not {encoding!r}")
-        self.stub = tf_grpc.ProviderStub(channel)
+        # ApplyResourceChange is not asked again: tfplugin6 has no client token, and a
+        # create throttled after it succeeded (its read-back) would create a second object
+        self.stub = _Retrying(tf_grpc.ProviderStub(channel), self, _throttled_diagnostic,
+                              once=frozenset({"ApplyResourceChange"}))
         self.driver = driver
         self.encoding = encoding
         self._schema: Any = None
         self._identity_schemas: Any = None
+        self._made: list[tuple[str, dict[str, Any]]] = []  # (tf type, state) of what is to delete
 
     # -- values ------------------------------------------------------------------
 
@@ -500,9 +679,31 @@ class PlainKit:
         return response
 
     def apply(self, tf_type: str, prior: dict | None, plan: Any, config: dict | None) -> Any:
-        return self.stub.ApplyResourceChange(tf.ApplyResourceChange.Request(
+        applied = self.stub.ApplyResourceChange(tf.ApplyResourceChange.Request(
             type_name=tf_type, prior_state=self.dv(prior, "resource", tf_type), planned_state=plan.planned_state,
             config=self.dv(config, "resource", tf_type), planned_private=plan.planned_private))
+        self._track(tf_type, prior, applied)
+        return applied
+
+    def _track(self, tf_type: str, prior: dict | None, applied: Any) -> None:
+        """What exists after this apply: its new state replaces its prior one
+        (none for a create), a null new state removes it (a delete)."""
+        new = self.value(applied.new_state, "resource", tf_type) if _set(applied.new_state) else None
+        if prior is not None:
+            self._made = [(t, st) for t, st in self._made if not (t == tf_type and st == prior)]
+        if isinstance(new, dict):
+            self._made.append((tf_type, new))
+
+    def cleanup(self) -> None:
+        """Delete what this kit's applies left, newest first; a failure is a
+        ``KitCleanupWarning``."""
+        made, self._made = self._made, []
+        for tf_type, state in reversed(made):
+            try:
+                self.delete(tf_type, state)
+            except Exception as exc:  # noqa: BLE001 - reported: the object keeps its markers
+                warnings.warn(f"contract kit (plain): {tf_type} left behind: {exc}", KitCleanupWarning,
+                              stacklevel=2)
 
     def create(self, role: str, stack: str, address: str) -> tuple[Sample, str, dict, dict]:
         """Plan + apply a create; returns (sample, tf_type, config, new_state)."""
@@ -541,6 +742,7 @@ def _identity_of(kit: PlainKit, response_identity: Any, tf_type: str) -> Any:
     return kit.value(data, "identity", tf_type) if _set(data) else None
 
 
+@_cleaning
 def plain_check_schema(kit: PlainKit) -> None:
     metadata = kit.stub.GetMetadata(tf.GetMetadata.Request())
     _no_errors(metadata.diagnostics, "metadata")
@@ -558,6 +760,7 @@ def plain_check_schema(kit: PlainKit) -> None:
     require(kit.driver.identity_data_source() in data_sources, "the curated identity data source is not served")
 
 
+@_cleaning
 def plain_check_configure(kit: PlainKit) -> None:
     good = kit.driver.provider_config()
     _no_errors(kit.stub.ValidateProviderConfig(tf.ValidateProviderConfig.Request(
@@ -571,6 +774,7 @@ def plain_check_configure(kit: PlainKit) -> None:
     kit.configure()
 
 
+@_cleaning
 def plain_check_lifecycle(kit: PlainKit) -> None:
     """create → read → no-op plan → update → replace plan → import → list → delete."""
     kit.configure()
@@ -633,6 +837,7 @@ def plain_check_lifecycle(kit: PlainKit) -> None:
     require(kit.read(tf_type, state) is None, "read after delete must return a null state")
 
 
+@_cleaning
 def plain_check_unknowns(kit: PlainKit) -> None:
     """A create plan leaves computed-only attributes unknown: real cty unknowns in
     msgpack; in JSON (no unknown) null in planned_state and listed in planned_private."""
@@ -649,39 +854,43 @@ def plain_check_unknowns(kit: PlainKit) -> None:
         require(name in unknown and shown, f"create plan: {name} must be unknown")
 
 
+@_cleaning
 def plain_check_tag_after_create(kit: PlainKit) -> None:
     kit.configure()
-    _, tf_type, _, state = kit.create("late_tag", "plain-late", "late")
+    _, tf_type, _, state = kit.create("late_tag", _stack("plain-late"), "late")
     require(kit.read(tf_type, state) == state, "late-tag type: read differs from the applied state")
     tags_attr = next(iter(kit.driver.tags_config(kit.sample("late_tag").type, {"k": "v"})))
     require(state.get(tags_attr), "tags must be set by the same ApplyResourceChange")
     kit.delete(tf_type, state)
 
 
+@_cleaning
 def plain_check_composite(kit: PlainKit) -> None:
     """Every step of a composite runs within one ApplyResourceChange."""
     if "composite" not in kit.driver.samples():
         return
     kit.configure()
-    sample, tf_type, config, state = kit.create("composite", "plain-comp", "comp")
+    sample, tf_type, config, state = kit.create("composite", _stack("plain-comp"), "comp")
     for name, value in config.items():
         if value is not None and not kit.attributes(tf_type)[name].write_only:
             require(state.get(name) == value, f"composite create: {name} = {state.get(name)!r}, want {value!r}")
     kit.delete(tf_type, state)
 
 
+@_cleaning
 def plain_check_lro(kit: PlainKit) -> None:
     """Long-running operations complete within one blocking ApplyResourceChange."""
     kit.configure()
-    _, tf_type, _, state = kit.create("lro", "plain-lro", "slow")
+    _, tf_type, _, state = kit.create("lro", _stack("plain-lro"), "slow")
     require(kit.read(tf_type, state) is not None, "LRO create must have completed when apply returns")
     kit.delete(tf_type, state)
     require(kit.read(tf_type, state) is None, "LRO delete must have completed when apply returns")
 
 
+@_cleaning
 def plain_check_secrets(kit: PlainKit) -> None:
     kit.configure()
-    sample, tf_type, _, state = kit.create("secret", "plain-sec", "sec")
+    sample, tf_type, _, state = kit.create("secret", _stack("plain-sec"), "sec")
     attributes = kit.attributes(tf_type)
     if sample.generated:
         require(attributes[sample.generated].sensitive, f"{sample.generated} must be sensitive in the schema")
@@ -694,6 +903,7 @@ def plain_check_secrets(kit: PlainKit) -> None:
     kit.delete(tf_type, state)
 
 
+@_cleaning
 def plain_check_fault_diagnostics(kit: PlainKit) -> None:
     """Failures are error diagnostics whose summary carries the provider code (05 § Errors in fallback)."""
     kit.configure()
@@ -703,7 +913,8 @@ def plain_check_fault_diagnostics(kit: PlainKit) -> None:
         code = kit.driver.inject("create", sample.type, name)
         config = kit.config(tf_type, sample.desired("fault"))
         plan = kit.plan(tf_type, None, config)
-        applied = kit.apply(tf_type, None, plan, config)
+        with kit.as_is():  # an injected Throttled must come back, not be retried away
+            applied = kit.apply(tf_type, None, plan, config)
         errors = _errors(applied.diagnostics)
         require(errors, f"{name}: injected failure not reported as an error diagnostic")
         require(errors[0].summary, f"{name}: empty diagnostic summary")
@@ -713,6 +924,7 @@ def plain_check_fault_diagnostics(kit: PlainKit) -> None:
                 f"{name}: a failed create must leave no state")
 
 
+@_cleaning
 def plain_check_identity_data_source(kit: PlainKit) -> None:
     kit.configure()
     source = kit.driver.identity_data_source()
