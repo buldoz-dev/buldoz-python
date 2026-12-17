@@ -127,7 +127,9 @@ def test_msgpack_vectors(value, t, wire):
     plain = value.value if isinstance(value, Typed) else value
     if isinstance(plain, dict) and isinstance(t, cty.ObjectType):
         plain = {k: plain.get(k) for k in t.attrs}
-    assert decoded == plain
+    assert cty.plain(decoded) == plain
+    if isinstance(value, Typed):
+        assert decoded == value  # the wire type survives: it re-encodes as sent
 
 
 @pytest.mark.parametrize("unknown, t, wire", [
@@ -382,3 +384,37 @@ def test_json_round_trip(data):
     value = data.draw(_values(t, allow_unknown=False))
     text = cty.encode_json(value, t)
     assert _normal(cty.decode_json(text, t), True) == _normal(value, True)
+
+
+@pytest.mark.parametrize("wire_type", [ListType(STRING), cty.SetType(STRING), cty.MapType(STRING),
+                                       cty.object_type({"a": STRING}, optional=["a"])])
+def test_dynamic_values_keep_their_wire_type(wire_type):
+    """A typed variable (list(string)) fed into a dynamic attribute comes back
+    with its type, not the tuple/object its literal implies (OpenTofu refused
+    "planned value TupleVal does not match ListVal"), in both encodings."""
+    t = cty.object_type({"v": DYNAMIC})
+    value = {"a": "x"} if isinstance(wire_type, cty.MapType | cty.ObjectType) else ["x"]
+    typed = {"v": Typed(wire_type, value)}
+    for encode, decode in ((cty.encode_msgpack, cty.decode_msgpack), (cty.encode_json, cty.decode_json)):
+        data = encode(typed, t)
+        decoded = decode(data, t)
+        assert decoded == typed and encode(decoded, t) == data
+        assert cty.plain(decoded) == {"v": value}
+    assert cty.decode_msgpack(cty.encode_msgpack({"v": ["x"]}, t), t) == {"v": ["x"]}  # a tuple stays plain
+
+
+def test_retype_restores_the_wire_types_of_a_value():
+    like = {"v": Typed(ListType(STRING), ["a"]), "w": "x", "n": [Typed(cty.MapType(STRING), {"k": "v"})]}
+    assert cty.retype({"v": ["a"], "w": "y", "n": [{"k": "v"}]}, like) == {**like, "w": "y"}
+    assert cty.retype({"v": ["b"]}, like) == {"v": ["b"]}  # a changed value keeps no stale type
+
+
+@pytest.mark.parametrize("text", ["1e2000000", "-1e2000000", "1e-2000000", "9" * 5000])
+def test_huge_numbers_decode_fast(text):
+    import time
+
+    started = time.monotonic()
+    value = cty.decode_msgpack(msgpack.packb(text), NUMBER)
+    assert cty.decode_msgpack(cty.encode_msgpack(value, NUMBER), NUMBER) == value
+    cty.encode_json(value, NUMBER)
+    assert time.monotonic() - started < 2

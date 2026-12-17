@@ -319,3 +319,39 @@ def test_observe_by_natural_key_without_identifier_is_a_partial_error(registry):
     responses = list(ext.ObserveBatch(request, None))
     assert [r.WhichOneof("result") for r in responses] == ["partial", "done"]
     assert responses[0].partial.error.raw.code == "NaturalKeyNotIdentifier"
+
+
+# ---------------------------------------------------------------------------- finding 4: dynamic wire types
+
+
+def test_plain_dynamic_values_keep_their_wire_type(tmp_path):
+    """A ``list(string)`` in a dynamic attribute comes back as a ``list(string)``
+    in the new state (not a tuple: Terraform refuses that, "planned value
+    TupleVal does not match ListVal"), through apply and read."""
+    from buldoz_provider import cty
+
+    entry = _entry("fake:Dyn")
+    entry["schema"]["properties"]["Value"] = {"type": ["string", "array"], "items": {"type": "string"}}
+    entry["names"]["/Value"] = "value"
+    write_bundle(tmp_path, ns="fake", version="1", entries=[entry])
+    registry = Registry(tmp_path)
+    cloud = Cloud()
+    plain = _Plain(registry, cloud)
+    t = cty.block_type(tf_schema(registry.get("fake:Dyn")).block)
+    assert t.attrs["Value"] == cty.DYNAMIC
+    value = cty.Typed(cty.ListType(cty.STRING), ["a", "b"])
+    config = {"Id": None, "Name": "n", "Secret": None, "Net": None, "Endpoint": None, "Tags": None, "Value": value}
+    planned = {**config, "Id": cty.UNKNOWN, "Endpoint": cty.UNKNOWN}
+
+    def msgpack(v):
+        return tf.DynamicValue(msgpack=cty.encode_msgpack(v, t))
+
+    response = plain.ApplyResourceChange(tf.ApplyResourceChange.Request(
+        type_name="fake_dyn", prior_state=msgpack(None), planned_state=msgpack(planned), config=msgpack(config)), None)
+    assert not response.diagnostics
+    state = from_dv(response.new_state, t)
+    assert state["Value"] == value and state["Id"] == "id-1"
+    assert cloud.objects["id-1"]["Value"] == ["a", "b"]  # the cloud sees plain JSON
+
+    read = plain.ReadResource(tf.ReadResource.Request(type_name="fake_dyn", current_state=response.new_state), None)
+    assert not read.diagnostics and from_dv(read.new_state, t)["Value"] == value

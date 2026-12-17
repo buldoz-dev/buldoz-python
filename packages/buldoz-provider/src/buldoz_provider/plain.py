@@ -161,7 +161,8 @@ def _replace_paths(spec: TypeSpec, prior: dict[str, Any], planned: dict[str, Any
     out = {n for n in spec.create_only if prior.get(n) != planned.get(n)}
     for path in spec.nested_create_only:
         name = str(path[0])
-        if values_at(prior.get(name), path[1:]) != values_at(planned.get(name), path[1:]):
+        before, after = cty.plain(prior.get(name)), cty.plain(planned.get(name))
+        if values_at(before, path[1:]) != values_at(after, path[1:]):
             out.add(name)
     return sorted(out)
 
@@ -254,8 +255,10 @@ def _jsonable(value: Any) -> Any:
     """What the operation API (JSON) can take: unknowns → null, Decimals → int/float."""
     if isinstance(value, cty.Unknown):
         return None
-    if isinstance(value, Decimal):
-        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, cty.Typed):
+        return _jsonable(value.value)
+    if isinstance(value, Decimal):  # an int only within what Python can write as text (4300 digits)
+        return int(value) if value == value.to_integral_value() and value.adjusted() < 4000 else float(value)
     if isinstance(value, dict):
         return {k: _jsonable(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -528,7 +531,8 @@ class Provider(tf_grpc.ProviderServicer):
                 self._not_configured() if spec else _diag("Invalid: UnknownResourceType", request.type_name)])
         t = self._resource_types[request.type_name]
         wire = self._wire(request.current_state)
-        current = from_dv(request.current_state, t)
+        typed_current = from_dv(request.current_state, t)
+        current = cty.plain(typed_current)
         if not current:
             return tf.ReadResource.Response(new_state=self._out(None, t, wire))
         identifier = {k: current.get(k) for k in spec.primary}
@@ -538,7 +542,7 @@ class Provider(tf_grpc.ProviderServicer):
             if exc.error_class == "NotFound":  # gone: Terraform removes it from state
                 return tf.ReadResource.Response(new_state=self._out(None, t, wire))
             return tf.ReadResource.Response(new_state=request.current_state, diagnostics=[_cloud_diag(exc)])
-        state = self._state(spec, view, carry=current)
+        state = cty.retype(self._state(spec, view, carry=current), typed_current)  # keep the wire types (_retyped)
         response = tf.ReadResource.Response(new_state=self._out(state, t, wire), private=request.private)
         identity = self._identity(spec, state, wire)
         if identity is not None:
@@ -626,18 +630,30 @@ class Provider(tf_grpc.ProviderServicer):
                 self._not_configured() if spec else _diag("Invalid: UnknownResourceType", request.type_name)])
         t = self._resource_types[request.type_name]
         wire = self._wire(request.planned_state, request.config, request.prior_state)
-        prior = from_dv(request.prior_state, t)
-        planned = _known(from_dv(request.planned_state, t))  # planned unknowns are what apply fills in
-        config = from_dv(request.config, t) or {}
+        prior = cty.plain(from_dv(request.prior_state, t))
+        typed_plan = from_dv(request.planned_state, t)  # with the wire types of dynamic values
+        planned = _known(cty.plain(typed_plan))  # planned unknowns are what apply fills in
+        config = cty.plain(from_dv(request.config, t)) or {}
         try:
             if planned is None:
                 self._delete(spec, instance, prior)
                 return tf.ApplyResourceChange.Response(new_state=self._out(None, t, wire))
             if not prior:
-                return self._create(spec, instance, planned, config, wire)
-            return self._update(spec, instance, prior, planned, config, wire)
+                return self._retyped(self._create(spec, instance, planned, config, wire), typed_plan, t, wire)
+            return self._retyped(self._update(spec, instance, prior, planned, config, wire), typed_plan, t, wire)
         except CloudError as exc:
             return tf.ApplyResourceChange.Response(new_state=request.prior_state, diagnostics=[_cloud_diag(exc)])
+
+    def _retyped(self, response: Any, like: Any, t: cty.Type, wire: str) -> Any:
+        """``response.new_state`` with the wire types ``like`` (the plan) gave
+        its dynamic values, where the cloud answered the same value: built
+        from the cloud's plain JSON, a ``list(string)`` would come back as a
+        tuple and Terraform refuse it. JSON (the contract kit's dialect) has no types."""
+        if wire != MSGPACK or not response.new_state.msgpack:
+            return response
+        state = from_dv(response.new_state, t)
+        response.new_state.CopyFrom(self._out(cty.retype(state, like), t, wire))
+        return response
 
     def _writable(self, spec: TypeSpec, values: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
         """What to send: settable attributes without their provider-assigned
