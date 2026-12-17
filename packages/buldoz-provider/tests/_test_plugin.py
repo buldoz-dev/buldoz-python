@@ -1,9 +1,14 @@
 """A minimal tfplugin6 provider used by test_goplugin.py (run as a subprocess).
 
 argv[1] (optional): "6" (default) or a comma-separated list of versions it speaks.
+TEST_PLUGIN_HANG=<seconds>: a thread that never ends keeps the process alive
+after Shutdown; serve's exit_timeout is set to <seconds>.
 """
 
+import os
 import sys
+import threading
+import time
 
 from buldoz_provider.gen.tfplugin6 import tfplugin6_pb2, tfplugin6_pb2_grpc
 from buldoz_provider.goplugin import serve
@@ -25,7 +30,11 @@ class Provider(tfplugin6_pb2_grpc.ProviderServicer):
 def main() -> int:
     versions = tuple(int(v) for v in (sys.argv[1] if len(sys.argv) > 1 else "6").split(","))
     print("plugin starting", file=sys.stderr)
-    return serve(lambda server: tfplugin6_pb2_grpc.add_ProviderServicer_to_server(Provider(), server), versions=versions)
+    hang = os.environ.get("TEST_PLUGIN_HANG")
+    if hang:
+        threading.Thread(target=lambda: time.sleep(3600)).start()  # not a daemon: blocks exit
+    return serve(lambda server: tfplugin6_pb2_grpc.add_ProviderServicer_to_server(Provider(), server),
+                 versions=versions, exit_timeout=float(hang or 10))
 
 
 if __name__ == "__main__":

@@ -224,12 +224,18 @@ def serve(
     *,
     versions: Sequence[int] = (APP_PROTOCOL_VERSION,),
     max_workers: int = 32,
+    exit_timeout: float = 10.0,
 ) -> int:
     """Run a plugin server until the client calls Shutdown. Returns the exit
     code (call ``sys.exit(serve(...))`` from the plugin's ``main``).
 
     ``register(server)`` adds the plugin's own services (tfplugin6.Provider,
     buldoz.v1.Extension) to the gRPC server.
+
+    After Shutdown the plugin has ``exit_timeout`` seconds to stop (in-flight
+    RPCs, the plugin's threads and exit handlers); past that the process
+    exits with code 1. The client may not be waiting for it
+    (``PluginClient.shutdown(wait=False)``), nor even be alive.
     """
     if os.environ.get(MAGIC_COOKIE_KEY) != MAGIC_COOKIE_VALUE:
         sys.stderr.write(NOT_A_PLUGIN)
@@ -285,6 +291,9 @@ def serve(
     sys.stdout = sys.stderr
 
     stop.wait()
+    watchdog = threading.Timer(exit_timeout, _exit_now, args=(exit_timeout,))
+    watchdog.daemon = True  # does not itself keep the process alive
+    watchdog.start()
     server.stop(grace=1).wait()
     try:
         os.unlink(path)
@@ -296,6 +305,11 @@ def serve(
         except OSError:
             pass
     return 0
+
+
+def _exit_now(timeout: float) -> None:
+    os.write(2, f"plugin still running {timeout}s after Shutdown: exiting\n".encode())
+    os._exit(1)
 
 
 def _negotiable(cert_pem: bytes) -> bool:
@@ -330,8 +344,17 @@ class PluginClient:
         reply = stub.Check(health_pb2.HealthCheckRequest(service=HEALTH_SERVICE), timeout=timeout)
         return reply.status == health_pb2.HealthCheckResponse.SERVING
 
-    def shutdown(self, timeout: float = 5.0) -> int:
-        """Ask the plugin to stop (GRPCController.Shutdown), then wait, then kill."""
+    def shutdown(self, timeout: float = 5.0, *, wait: bool = True) -> int | None:
+        """Ask the plugin to stop (GRPCController.Shutdown), then wait for it to
+        exit, killing it after ``timeout``; return its exit code.
+
+        ``wait=False`` returns as soon as the plugin has answered Shutdown
+        (every earlier RPC has been answered too) and leaves its teardown
+        (gRPC server stop, socket removal, interpreter exit: 25-65 ms for a
+        Python provider) off the caller's path: a daemon thread reaps it,
+        killing it after ``timeout`` if it is still running. The plugin still
+        stops gracefully; ``serve`` bounds its own teardown, so a plugin
+        outliving a caller that exited meanwhile still ends. Returns None."""
         if self.process.poll() is None:
             try:
                 grpc_controller_pb2_grpc.GRPCControllerStub(self.channel).Shutdown(
@@ -340,11 +363,10 @@ class PluginClient:
             except grpc.RpcError:
                 pass  # the server may close the connection while answering
         self.channel.close()
-        try:
-            return self.process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            return self.process.wait()
+        if not wait:
+            threading.Thread(target=_reap, args=(self.process, timeout), daemon=True, name="plugin-reaper").start()
+            return None
+        return _reap(self.process, timeout)
 
     def kill(self) -> None:
         self.channel.close()
@@ -356,6 +378,14 @@ class PluginClient:
 
     def __exit__(self, *exc) -> None:
         self.shutdown()
+
+
+def _reap(process: subprocess.Popen, timeout: float) -> int:
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        return process.wait()
 
 
 def launch(

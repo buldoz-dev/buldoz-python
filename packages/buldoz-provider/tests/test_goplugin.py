@@ -4,6 +4,7 @@ import base64
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import grpc
@@ -120,3 +121,26 @@ def test_no_common_version_fails_on_both_sides():
     with pytest.raises(PluginError, match="exited before we could connect") as info:
         launch([*PLUGIN, "6"], versions=(5,), timeout=10)
     assert "client offered 5" in info.value.stderr
+
+
+def test_shutdown_without_waiting_for_the_exit():
+    """wait=False returns once Shutdown is answered; the plugin still stops
+    gracefully on its own (removes its socket, exits 0) and is reaped."""
+    client = launch(PLUGIN, timeout=20)
+    assert client.health()
+    assert client.shutdown(wait=False) is None
+    assert client.process.wait(timeout=10) == 0
+    assert not os.path.exists(client.address.removeprefix("unix:"))
+
+
+def test_a_plugin_that_does_not_stop_exits_after_exit_timeout():
+    """A thread that never ends cannot keep a plugin alive after Shutdown: the
+    client may not be waiting (wait=False) or may be gone."""
+    client = launch(PLUGIN, env=dict(os.environ, TEST_PLUGIN_HANG="0.5"), timeout=20)
+    started = time.monotonic()
+    assert client.shutdown(timeout=10) == 1
+    assert time.monotonic() - started < 5
+    deadline = time.monotonic() + 5  # the stderr pump may lag behind the exit
+    while "still running 0.5s after Shutdown" not in client.stderr_tail():
+        assert time.monotonic() < deadline, client.stderr_tail()
+        time.sleep(0.01)
