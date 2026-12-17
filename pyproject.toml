@@ -21,6 +21,7 @@ dev = [
     "buldoz-core",
     "buldoz-provider",
     "pytest>=8.3",
+    "pytest-xdist>=3.8",
     "hypothesis>=6.120",
     "jsonpatch>=1.33",
     "grpcio-tools==1.86.0",  # pinned: buldoz-provider stubs are generated with it
@@ -39,4 +40,4 @@ known-first-party = ["buldoz", "buldoz_core", "buldoz_provider", "adapter", "con
 
 [tool.pytest.ini_options]
 testpaths = ["packages/buldoz-core/tests", "packages/buldoz-frontend/tests", "packages/buldoz-provider/tests", "conformance"]
-addopts = "-ra"
+addopts = "-ra -n auto --maxprocesses 8"  # pytest-xdist; -n 0 to debug serially
