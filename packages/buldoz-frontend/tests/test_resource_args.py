@@ -6,10 +6,10 @@ from __future__ import annotations
 import textwrap
 
 import pytest
+from frontend_support import CONFIG, entry, node
 
 from buldoz import BuldozError
 from buldoz_core.registry import write_bundle
-from conftest import CONFIG, entry, node
 
 
 def test_none_keyword_means_unset(run):

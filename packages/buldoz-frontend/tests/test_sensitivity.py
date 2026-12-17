@@ -7,9 +7,9 @@ from __future__ import annotations
 import json
 
 import pytest
+from frontend_support import node
 
 from buldoz import BuldozError
-from conftest import node
 
 PW = "hunter2"
 

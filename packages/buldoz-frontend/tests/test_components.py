@@ -6,9 +6,9 @@ from __future__ import annotations
 import textwrap
 
 import pytest
+from frontend_support import node
 
 from buldoz import BuldozError
-from conftest import node
 
 NET = '''
 class Net(ComponentResource):
