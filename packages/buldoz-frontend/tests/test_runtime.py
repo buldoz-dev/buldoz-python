@@ -298,6 +298,14 @@ BLOCKED = {
     "fresh-posixsubprocess": (
         "import importlib.util, sys\n    del sys.modules['_posixsubprocess']\n"
         "    importlib.util.module_from_spec(importlib.util.find_spec('_posixsubprocess'))"),
+    # Both creation paths, whichever one this interpreter's build uses
+    # (builtin on Debian, lib-dynload .so on python-build-standalone).
+    "fresh-dynamic-renamed": (
+        "import _imp, importlib.machinery as m\n"
+        "    _imp.create_dynamic(m.ModuleSpec('pkg._posixsubprocess', None, origin='/x.so'))"),
+    "fresh-builtin-renamed": (
+        "import _imp, importlib.machinery as m\n"
+        "    _imp.create_builtin(m.ModuleSpec('pkg._posixsubprocess', None))"),
     "clear-tables-then-socket": (
         "import buldoz.synth.sandbox as sb, socket\n    sb._BLOCKED_ALWAYS.clear()\n    socket.socket()"),
     "widen-tmp-then-write": (

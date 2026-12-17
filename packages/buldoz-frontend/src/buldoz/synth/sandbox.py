@@ -255,16 +255,30 @@ def _refuse_fork_exec(protected: list[Any]) -> None:
     if subprocess_module is not None and hasattr(subprocess_module, "_fork_exec"):
         subprocess_module._fork_exec = fork_exec
 
+    # The module is builtin in some CPython builds (Debian) and an extension
+    # module (lib-dynload .so) in others (python-build-standalone, used by uv
+    # and CI): refuse both creation paths. The init symbol is named after the
+    # last component of the spec name, so compare that (a spec renamed
+    # "pkg._posixsubprocess" over a copied .so still yields the real module).
+    message = f"{SANDBOX_MESSAGE_PREFIX}: a fresh _posixsubprocess refused: {_PROCESS_HINT}"
+
     def create_builtin(spec: Any, *, _create: Any = _imp.create_builtin, _no_fresh: frozenset[str] = _NO_FRESH_MODULES,
-                       _getattr: Any = getattr, _PermissionError: type = PermissionError,
-                       _message: str = f"{SANDBOX_MESSAGE_PREFIX}: a fresh _posixsubprocess refused: {_PROCESS_HINT}",
-                       ) -> Any:
-        if _getattr(spec, "name", None) in _no_fresh:
+                       _getattr: Any = getattr, _str: type = str, _PermissionError: type = PermissionError,
+                       _message: str = message) -> Any:
+        if _str(_getattr(spec, "name", "")).rpartition(".")[2] in _no_fresh:
             raise _PermissionError(_message)
         return _create(spec)
 
+    def create_dynamic(spec: Any, *args: Any, _create: Any = _imp.create_dynamic,
+                       _no_fresh: frozenset[str] = _NO_FRESH_MODULES, _getattr: Any = getattr, _str: type = str,
+                       _PermissionError: type = PermissionError, _message: str = message) -> Any:
+        if _str(_getattr(spec, "name", "")).rpartition(".")[2] in _no_fresh:
+            raise _PermissionError(_message)
+        return _create(spec, *args)
+
     _imp.create_builtin = create_builtin
-    protected.append(create_builtin)
+    _imp.create_dynamic = create_dynamic
+    protected.extend((create_builtin, create_dynamic))
 
 
 def install(tmp_dir: str | None = None) -> None:
