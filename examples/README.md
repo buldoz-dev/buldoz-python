@@ -28,20 +28,22 @@ bdz plan                       # synth + observe + plan; writes nothing
 bdz apply --yes                # plan, then apply it
 bdz output                     # the stack's exports, now
 bdz plan -c visibility_timeout=120   # a change: one update, one property
-bdz apply --destroy --yes      # delete everything the stack owns
+bdz destroy --yes              # delete everything the stack owns
 ```
 
 On AWS: unset `AWS_ENDPOINT_URL`, use your credentials, and set
 `"aws:account"` (and `"aws:region"`) in `buldoz.toml` to your account.
 
-`app` and `stacks` deploy Lambda functions: their inline code (write-only in
-the registry) and the secret travel sealed, so the local store needs keys
-first (once per store, then once per stack):
+`app` and `stacks` deploy Lambda functions: a plan file carries their
+inline code (write-only in the registry) only sealed, with the store keys.
+The first `bdz plan` of a new local store creates them (passphrase KEK:
+`BULDOZ_PASSPHRASE`, or typed twice on a terminal); every later command
+needs the same passphrase. Otherwise:
 
 ```sh
-export BULDOZ_PASSPHRASE=...   # the store's key-encryption passphrase
-bdz state init --kek passphrase   # before any other command: a plain store cannot be upgraded
-bdz state keys init
+export BULDOZ_PASSPHRASE=...      # the store's key-encryption passphrase
+bdz state init --kek passphrase   # a store already used without keys: adds them
+bdz state keys init               # another stack of a store that has keys: its data key
 ```
 
 ## Editor support

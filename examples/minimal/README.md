@@ -16,5 +16,5 @@ the queue URL and the dead-letter queue's ARN as exports.
 ```sh
 bdz plan && bdz apply --yes && bdz output
 bdz plan -c visibility_timeout=120     # one update: VisibilityTimeout 60 → 120
-bdz apply --destroy --yes
+bdz destroy --yes
 ```
