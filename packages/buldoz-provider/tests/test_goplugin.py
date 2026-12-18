@@ -16,8 +16,11 @@ from buldoz_provider.goplugin import (
     MAGIC_COOKIE_KEY,
     MAGIC_COOKIE_VALUE,
     NOT_A_PLUGIN,
+    STDERR_LINE_MAX,
+    STDERR_TAIL_LINES,
     PluginError,
     generate_cert,
+    keep_stderr_line,
     launch,
 )
 
@@ -207,3 +210,49 @@ def test_plugin_stops_when_its_client_dies():
         assert _gone(plugin_pid, 10)
     finally:
         parent.kill()
+
+
+# --------------------------------------------------------------------------- stderr tail
+
+
+@pytest.mark.parametrize(("line", "kept"), [
+    ('{"@level":"trace","@message":"HTTP Request Sent","@module":"aws"}\n', False),
+    ('{"@caller":"x.go:1","@level":"debug","@message":"m"}\n', False),
+    ('{"@level":"info","@message":"configured"}\n', True),
+    ('{"@level":"warn","@message":"deprecated"}\n', True),
+    ('{"@level":"error","@message":"boom"}\n', True),
+    ("2026-12-17T10:00:00.000Z [TRACE] provider: noise\n", False),
+    ("2026-12-17T10:00:00.000Z [DEBUG] provider: noise\n", False),
+    ("2026-12-17T10:00:00.000Z [WARN]  provider: kept\n", True),
+    ("panic: runtime error: invalid memory address\n", True),  # no level: always kept
+    ('{"not":"a log line"}\n', True),
+])
+def test_stderr_lines_below_info_are_dropped(line, kept):
+    assert (keep_stderr_line(line) is not None) == kept
+    assert keep_stderr_line(line, "trace") == line  # everything kept at trace
+
+
+def test_stderr_long_lines_are_cut():
+    line = "x" * (STDERR_LINE_MAX * 3) + "\n"
+    kept = keep_stderr_line(line)
+    assert kept.startswith("x" * STDERR_LINE_MAX) and len(kept) < STDERR_LINE_MAX + 100
+    assert f"{STDERR_LINE_MAX * 2 + 1} characters cut" in kept
+
+
+def test_trace_logging_plugin_keeps_its_useful_stderr_lines():
+    """tf-aws.md: hashicorp/aws logs at trace whatever TF_LOG says (3,391 lines
+    for three small lifecycles); the 200-line tail must still hold the start
+    message and the warning, not trace noise."""
+    env = {**os.environ, "TEST_PLUGIN_TRACE_LINES": str(STDERR_TAIL_LINES * 5)}
+    client = launch(PLUGIN, env=env, timeout=20)
+    try:
+        deadline = time.monotonic() + 10
+        while "kept warning" not in client.stderr_tail() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        tail = client.stderr_tail()
+        assert "plugin starting" in tail and "kept warning" in tail and "noise" not in tail
+        assert client.stderr_dropped == STDERR_TAIL_LINES * 5
+    finally:
+        client.shutdown()
+    with pytest.raises(ValueError, match="stderr_min_level"):
+        launch(PLUGIN, stderr_min_level="verbose")

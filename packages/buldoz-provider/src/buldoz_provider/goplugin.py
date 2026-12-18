@@ -56,6 +56,7 @@ import base64
 import datetime
 import os
 import queue
+import re
 import secrets
 import signal
 import subprocess
@@ -89,6 +90,7 @@ __all__ = [
     "PluginClient",
     "PluginError",
     "generate_cert",
+    "keep_stderr_line",
     "launch",
     "serve",
 ]
@@ -99,6 +101,16 @@ CORE_PROTOCOL_VERSION = 1
 APP_PROTOCOL_VERSION = 6  # tfplugin6
 MAX_MESSAGE_BYTES = 256 * 1024 * 1024  # both directions, both sides (gRPC defaults to 4 MiB received)
 HEALTH_SERVICE = "plugin"  # go-plugin GRPCServiceName
+
+# Plugin stderr (client side): drained always, a bounded tail kept for error
+# reports. Log lines below STDERR_MIN_LEVEL are dropped from the tail.
+STDERR_TAIL_LINES = 200
+STDERR_LINE_MAX = 4096  # characters kept of one line
+STDERR_MIN_LEVEL = "info"
+STDERR_LEVEL_WINDOW = 512  # where a line's level is looked for
+_LEVELS = {"trace": 0, "debug": 1, "info": 2, "warn": 3, "warning": 3, "error": 4, "off": 5}
+_JSON_LEVEL = re.compile(r'"@level"\s*:\s*"(\w+)"')  # hclog JSON format
+_TEXT_LEVEL = re.compile(r"^[^\[\n]{0,64}\[(TRACE|DEBUG|INFO|WARN|ERROR)\]")  # hclog text format
 
 NOT_A_PLUGIN = (
     "This binary is a plugin. These are not meant to be executed directly.\n"
@@ -364,10 +376,18 @@ class PluginClient:
     protocol_version: int
     address: str
     server_cert_pem: bytes | None = None  # AutoMTLS: the certificate the plugin announced
-    _stderr: deque = field(default_factory=lambda: deque(maxlen=200), repr=False)
+    _stderr: deque = field(default_factory=lambda: deque(maxlen=STDERR_TAIL_LINES), repr=False)
+    _stderr_dropped: list = field(default_factory=lambda: [0], repr=False)
 
     def stderr_tail(self) -> str:
+        """The last ``STDERR_TAIL_LINES`` lines the plugin wrote on stderr,
+        without its log lines below ``info`` (``keep_stderr_line``)."""
         return "".join(self._stderr)
+
+    @property
+    def stderr_dropped(self) -> int:
+        """How many stderr lines were dropped by level so far."""
+        return self._stderr_dropped[0]
 
     def health(self, timeout: float = 5.0) -> bool:
         stub = health_pb2_grpc.HealthStub(self.channel)
@@ -426,8 +446,13 @@ def launch(
     auto_mtls: bool = True,
     timeout: float = 30.0,
     socket_dir: str | None = None,
+    stderr_min_level: str = STDERR_MIN_LEVEL,
 ) -> PluginClient:
-    """Start a plugin and complete the go-plugin handshake (client side)."""
+    """Start a plugin and complete the go-plugin handshake (client side).
+    ``stderr_min_level``: log lines below it are drained but not kept in
+    ``stderr_tail`` (``keep_stderr_line``)."""
+    if stderr_min_level not in _LEVELS:
+        raise ValueError(f"stderr_min_level must be one of {', '.join(_LEVELS)}")
     versions = sorted(set(versions))
     child_env = dict(os.environ if env is None else env)
     child_env.update(
@@ -449,7 +474,7 @@ def launch(
         list(command), env=child_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     try:
-        return _handshake(process, versions, auto_mtls, client_cert, client_key, timeout)
+        return _handshake(process, versions, auto_mtls, client_cert, client_key, timeout, stderr_min_level)
     except BaseException as exc:  # never leave the plugin running behind a failed launch
         if process.poll() is None:
             process.kill()
@@ -461,9 +486,34 @@ def launch(
         raise PluginError(f"plugin handshake failed: {type(exc).__name__}: {exc}", "") from exc
 
 
+def stderr_level(line: str) -> str | None:
+    """The log level of one plugin stderr line, lower case, or None when it
+    has none (a panic, a plain message). Terraform providers log through
+    terraform-plugin-log / hclog: JSON lines (``{"@level":"trace",...}``) or
+    the text form (``2026-12-17T10:00:00.000Z [TRACE] provider: ...``)."""
+    head = line[:STDERR_LEVEL_WINDOW]
+    match = _JSON_LEVEL.search(head) if head.startswith("{") else _TEXT_LEVEL.match(head)
+    return match.group(1).lower() if match else None
+
+
+def keep_stderr_line(line: str, min_level: str = STDERR_MIN_LEVEL) -> str | None:
+    """What the bounded stderr tail keeps of a line: None for log lines below
+    ``min_level`` (hashicorp/aws logs at **trace** whatever ``TF_LOG`` says:
+    thousands of lines per lifecycle would push every useful line out of the
+    tail), the line cut to ``STDERR_LINE_MAX`` characters otherwise. Lines
+    without a level (panics, plain prints) are always kept."""
+    level = stderr_level(line)
+    if level is not None and _LEVELS.get(level, len(_LEVELS)) < _LEVELS[min_level]:
+        return None
+    if len(line) > STDERR_LINE_MAX:
+        return line[:STDERR_LINE_MAX] + f"… [{len(line) - STDERR_LINE_MAX} characters cut]\n"
+    return line
+
+
 def _handshake(process: subprocess.Popen, versions: list[int], auto_mtls: bool, client_cert: bytes | None,
-               client_key: bytes | None, timeout: float) -> PluginClient:
-    stderr_tail: deque = deque(maxlen=200)
+               client_key: bytes | None, timeout: float, stderr_min_level: str = STDERR_MIN_LEVEL) -> PluginClient:
+    stderr_tail: deque = deque(maxlen=STDERR_TAIL_LINES)
+    dropped = [0]
     lines: queue.Queue[str | None] = queue.Queue()
 
     def pump_stdout() -> None:
@@ -472,8 +522,13 @@ def _handshake(process: subprocess.Popen, versions: list[int], auto_mtls: bool, 
         lines.put(None)
 
     def pump_stderr() -> None:
+        # drains everything (a full pipe would block the plugin); keeps a bounded, filtered tail
         for raw in process.stderr:  # type: ignore[union-attr]
-            stderr_tail.append(raw.decode("utf-8", "replace"))
+            kept = keep_stderr_line(raw.decode("utf-8", "replace"), stderr_min_level)
+            if kept is None:
+                dropped[0] += 1
+            else:
+                stderr_tail.append(kept)
 
     threading.Thread(target=pump_stdout, daemon=True).start()
     threading.Thread(target=pump_stderr, daemon=True).start()
@@ -539,5 +594,6 @@ def _handshake(process: subprocess.Popen, versions: list[int], auto_mtls: bool, 
 
     client = PluginClient(process, channel, int(parts[1]), target, server_cert_pem)
     client._stderr = stderr_tail
+    client._stderr_dropped = dropped
     threading.Thread(target=lambda: [None for _ in iter(lambda: lines.get(), None)], daemon=True).start()
     return client

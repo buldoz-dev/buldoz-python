@@ -3,6 +3,7 @@
 argv[1] (optional): "6" (default) or a comma-separated list of versions it speaks.
 TEST_PLUGIN_HANG=<seconds>: a thread that never ends keeps the process alive
 after Shutdown; serve's exit_timeout is set to <seconds>.
+TEST_PLUGIN_TRACE_LINES=<n>: n hclog JSON trace lines then one warning on stderr.
 """
 
 import os
@@ -30,6 +31,11 @@ class Provider(tfplugin6_pb2_grpc.ProviderServicer):
 def main() -> int:
     versions = tuple(int(v) for v in (sys.argv[1] if len(sys.argv) > 1 else "6").split(","))
     print("plugin starting", file=sys.stderr)
+    trace_lines = int(os.environ.get("TEST_PLUGIN_TRACE_LINES") or 0)
+    for n in range(trace_lines):  # hclog JSON, as Go providers log at trace whatever TF_LOG says
+        print(f'{{"@level":"trace","@message":"noise {n}","@module":"provider"}}', file=sys.stderr)
+    if trace_lines:
+        print('{"@level":"warn","@message":"kept warning","@module":"provider"}', file=sys.stderr, flush=True)
     hang = os.environ.get("TEST_PLUGIN_HANG")
     if hang:
         threading.Thread(target=lambda: time.sleep(3600)).start()  # not a daemon: blocks exit

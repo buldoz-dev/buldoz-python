@@ -14,11 +14,12 @@ import threading
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-
-from jsonschema import Draft202012Validator
+from typing import TYPE_CHECKING, Any
 
 from buldoz_core.registry import Bundle
+
+if TYPE_CHECKING:  # pragma: no cover
+    from jsonschema import Draft202012Validator
 
 
 def _top(paths: list[list[Any]] | None) -> set[str]:
@@ -76,7 +77,18 @@ def strip_paths(values: dict[str, Any], paths: list[tuple[Any, ...]]) -> dict[st
 class TypeSpec:
     name: str
     entry: dict[str, Any]
-    validator: Draft202012Validator = field(repr=False)
+    _validator: Draft202012Validator | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def validator(self) -> Draft202012Validator:
+        """The entry's JSON Schema validator, built on first use: ``jsonschema``
+        is not even imported by a provider that never validates (its process
+        starts ≈ 60 ms sooner, once per (backend, phase) of a plain provider)."""
+        if self._validator is None:
+            from jsonschema import Draft202012Validator
+
+            self._validator = Draft202012Validator(self.entry.get("schema", {}))
+        return self._validator
 
     # -- identity ------------------------------------------------------------
     @property
@@ -232,7 +244,7 @@ class _Types(Mapping[str, TypeSpec]):
             spec = self._specs.get(name)
             if spec is None:
                 entry = self._bundle.entry(name)
-                spec = self._specs[name] = TypeSpec(name, entry, Draft202012Validator(entry.get("schema", {})))
+                spec = self._specs[name] = TypeSpec(name, entry)
         return spec
 
     def __iter__(self) -> Iterator[str]:

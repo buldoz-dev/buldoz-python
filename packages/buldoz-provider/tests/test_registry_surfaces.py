@@ -35,6 +35,15 @@ def test_registry_and_plain_surface_read_entries_on_first_use():
     assert registry.children_of("fake:Parent") == [("fake:Rule", "ParentId")]
 
 
+def test_entry_validator_is_built_on_first_use():
+    """A plain provider process (one per backend and phase) never validates:
+    ``jsonschema`` stays out of its start."""
+    spec = Registry(REGISTRY).get("fake:Tagged")
+    assert spec._validator is None  # noqa: SLF001
+    assert spec.validator is spec.validator
+    assert not spec.validator.is_valid({"Size": "not a number"}) and spec.validator.is_valid({"Size": 2})
+
+
 def test_tag_values_in_both_formats():
     assert tag_map([{"Key": "a", "Value": "1"}]) == tag_map({"a": "1"}) == {"a": "1"}
     assert tag_map(None) == {}
