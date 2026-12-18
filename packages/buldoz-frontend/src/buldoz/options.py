@@ -22,8 +22,9 @@ additional_secret_outputs  sensitive_paths
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ._program import BuldozError
 
@@ -52,26 +53,56 @@ _UNSUPPORTED = {
 class ResourceOptions:
     """Resource options, as in Pulumi (12 § B4)."""
 
-    def __init__(self, **options: Any):
-        for name in options:
-            if name in _UNSUPPORTED:
-                raise BuldozError(f"ResourceOptions({name}=…): {_UNSUPPORTED[name]}")
-            if name not in _SUPPORTED:
-                raise BuldozError(f"ResourceOptions has no option {name!r}")
-        self.parent = options.get("parent")
-        self.provider = options.get("provider")
-        self.providers = options.get("providers")
-        self.depends_on = list(options.get("depends_on") or [])
-        self.protect = options.get("protect")
-        self.retain_on_delete = options.get("retain_on_delete")
-        self.ignore_changes = list(options.get("ignore_changes") or [])
-        self.replace_on_changes = list(options.get("replace_on_changes") or [])
-        self.replacement_trigger = options.get("replacement_trigger")
-        self.delete_before_replace = options.get("delete_before_replace")
-        self.custom_timeouts = options.get("custom_timeouts")
-        self.aliases = list(options.get("aliases") or [])
-        self.import_ = options.get("import_")
-        self.additional_secret_outputs = list(options.get("additional_secret_outputs") or [])
+    if TYPE_CHECKING:  # the signature editors and type checkers see; at run time, unknown names get a hint
+        parent: Any
+        provider: Any
+        providers: Any
+        depends_on: list[Any]
+        protect: bool | None
+        retain_on_delete: bool | None
+        ignore_changes: list[str]
+        replace_on_changes: list[str]
+        replacement_trigger: Any
+        delete_before_replace: bool | None
+        custom_timeouts: Any
+        aliases: list[Any]
+        import_: Any
+        additional_secret_outputs: list[str]
+
+        def __init__(self, *, parent: Any = None, provider: Any = None,
+                     providers: Sequence[Any] | Mapping[str, Any] | None = None, depends_on: Sequence[Any] | None = None,
+                     protect: bool | None = None, retain_on_delete: bool | None = None,
+                     ignore_changes: Sequence[str] | None = None, replace_on_changes: Sequence[str] | None = None,
+                     replacement_trigger: Any = None, delete_before_replace: bool | None = None,
+                     custom_timeouts: CustomTimeouts | Mapping[str, str] | None = None,
+                     aliases: Sequence[Alias | str] | None = None, import_: Any = None,
+                     additional_secret_outputs: Sequence[str] | None = None) -> None: ...
+
+    else:
+        def __init__(self, **options: Any):
+            for name in options:
+                if name in _UNSUPPORTED or name not in _SUPPORTED:
+                    from ._hints import did_you_mean
+                    from .origin import capture
+
+                    origin = capture()[0]
+                    if name in _UNSUPPORTED:
+                        raise BuldozError(f"ResourceOptions({name}=…): {_UNSUPPORTED[name]}", origin)
+                    raise BuldozError(f"ResourceOptions has no option {name!r}{did_you_mean(name, _SUPPORTED)}", origin)
+            self.parent = options.get("parent")
+            self.provider = options.get("provider")
+            self.providers = options.get("providers")
+            self.depends_on = list(options.get("depends_on") or [])
+            self.protect = options.get("protect")
+            self.retain_on_delete = options.get("retain_on_delete")
+            self.ignore_changes = list(options.get("ignore_changes") or [])
+            self.replace_on_changes = list(options.get("replace_on_changes") or [])
+            self.replacement_trigger = options.get("replacement_trigger")
+            self.delete_before_replace = options.get("delete_before_replace")
+            self.custom_timeouts = options.get("custom_timeouts")
+            self.aliases = list(options.get("aliases") or [])
+            self.import_ = options.get("import_")
+            self.additional_secret_outputs = list(options.get("additional_secret_outputs") or [])
 
     @staticmethod
     def merge(base: ResourceOptions | None, extra: ResourceOptions | None) -> ResourceOptions:

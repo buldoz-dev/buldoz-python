@@ -28,6 +28,7 @@ class BuldozError(Exception):
     def __init__(self, message: str, origin: dict[str, Any] | None = None):
         where = f" ({origin['file']}:{origin['line']})" if origin else ""
         super().__init__(f"{message}{where}")
+        self.message = message
         self.origin = origin
 
 

@@ -193,6 +193,41 @@ def test_user_exception_logs_innermost_user_frame(tmp_path):
     assert "emit" not in run.methods()
 
 
+def test_a_buldoz_error_is_one_line_with_its_source(tmp_path):
+    """12 § A7: a diagnosed user error reads ``file:line: message`` and the
+    line itself, not a traceback through runpy and the front-end."""
+    run = run_synth(tmp_path, "import buldoz\n\nbuldoz.export('bucketName', 1)\n")
+    assert run.returncode == 1
+    [log] = run.params("log")
+    assert log["message"].splitlines() == [
+        "main.py:3: export name 'bucketName' must match [a-z][a-z0-9_]{0,63} (01); did you mean 'bucket_name'?",
+        "    buldoz.export('bucketName', 1)"]
+    assert log["origin"] == {"file": "main.py", "line": 3}
+
+
+def test_other_errors_keep_the_program_frames_only(tmp_path):
+    run = run_synth(tmp_path, "import helper\nhelper.build()\n",
+                    files={"helper.py": "def build():\n    raise ValueError('bad cidr')\n"})
+    [log] = run.params("log")
+    text = log["message"]
+    assert text.startswith("Traceback (program frames only; BULDOZ_SYNTH_TRACEBACK=1 for all):")
+    assert 'File "main.py", line 2' in text and 'File "helper.py", line 2' in text
+    assert "runpy" not in text and "buldoz" not in text.split("\n", 1)[1]
+    assert text.endswith("ValueError: bad cidr")
+
+
+def test_full_traceback_on_request(tmp_path, monkeypatch):
+    from buldoz.synth import runtime
+
+    monkeypatch.setenv("BULDOZ_SYNTH_TRACEBACK", "1")
+    monkeypatch.setitem(runtime._state, "root", str(tmp_path))
+    try:
+        raise ValueError("x")
+    except ValueError as exc:
+        text, _ = runtime.failure_text(exc)
+    assert text.startswith("Traceback (most recent call last):") and "test_runtime.py" in text
+
+
 def test_no_emit_just_exits_0(tmp_path):
     run = run_synth(tmp_path, "x = 1\n")
     assert run.returncode == 0 and run.methods() == ["hello"]
