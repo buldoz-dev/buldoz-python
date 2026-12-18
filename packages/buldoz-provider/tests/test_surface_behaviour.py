@@ -3,7 +3,7 @@ cloud: nested property paths, LROs (pending tags, plain-mode polling and
 timeout), integer identifiers, configured provider-computed values, natural
 keys that are not the identifier, a composite's tags step removing the owned
 tags a program dropped and keeping the others (put-style tag writes), a tag
-call failing after a create naming the object it made."""
+call or (plain) read-back failing after a create naming the object it made."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from buldoz_core.registry import write_bundle
+from buldoz_provider import cty
 from buldoz_provider import plain as plain_module
 from buldoz_provider.errors import CloudError
 from buldoz_provider.extension import Extension, from_jv, jv
@@ -447,6 +448,64 @@ def test_a_create_failing_before_it_made_anything_names_nothing(registry):
     cloud.fail["create"] = CloudError({"class": "Transient", "code": "InternalError", "message": "5xx"})
     result = _apply(_Ext(registry, cloud), pb.ApplyRequest.CREATE, {"Name": "n"})
     assert result.WhichOneof("result") == "error" and not result.error.HasField("identifier")
+
+
+def _plain_create(plain: _Plain, tags: list[dict[str, str]] | None = None,
+                  wire: str = plain_module.JSON) -> tf.ApplyResourceChange.Response:
+    config = {"Id": None, "Name": "n", "Secret": None, "Net": None, "Endpoint": None, "Tags": tags}
+    if wire == plain_module.MSGPACK:
+        t = plain._resource_types["fake_db"]  # noqa: SLF001
+
+        def value(v: Any) -> tf.DynamicValue:
+            return tf.DynamicValue(msgpack=cty.encode_msgpack(v, t))
+    else:
+        value = dv
+    return plain.ApplyResourceChange(tf.ApplyResourceChange.Request(
+        type_name="fake_db", prior_state=value(None), planned_state=value(config), config=value(config)), None)
+
+
+@pytest.mark.parametrize("wire", [plain_module.JSON, plain_module.MSGPACK])
+def test_plain_create_whose_read_back_fails_keeps_the_object_in_state(registry, wire):
+    """Simulation (plain mode, seeds 23 and 40): the create made the object,
+    the read right after it failed. The answer is the error with the
+    identifier-only state, never a null state (the object outside state,
+    created again on retry): Terraform and the engine's plain path take it
+    as made (tainted)."""
+    cloud = Cloud()
+    cloud.fail["read"] = CloudError({"class": "Throttled", "code": "Throttling", "message": "slow down"})
+    plain = _Plain(registry, cloud)
+    response = _plain_create(plain, wire=wire)
+    assert [d.summary for d in response.diagnostics] == ["Throttled: Throttling"]
+    state = cty.plain(from_dv(response.new_state, plain._resource_types["fake_db"]))  # noqa: SLF001
+    assert state["Id"] == "id-1" and state["Name"] is None  # only what is known: the identifier
+    assert response.HasField("new_identity")
+    assert cloud.objects["id-1"]["Name"] == "n"
+
+
+def test_plain_create_whose_tag_call_and_read_back_fail_keeps_the_object_in_state(registry):
+    cloud = Cloud()
+    cloud.fail["tag"] = CloudError({"class": "Forbidden", "code": "AccessDenied", "message": "no tagging"})
+    cloud.fail["read"] = CloudError({"class": "Transient", "code": "InternalError", "message": "5xx"})
+    response = _plain_create(_Plain(registry, cloud), tags=[{"Key": "k", "Value": "v"}])
+    assert [d.summary for d in response.diagnostics] == ["Forbidden: AccessDenied", "Transient: InternalError"]
+    assert from_dv(response.new_state)["Id"] == "id-1"
+
+
+def test_plain_create_whose_tag_call_fails_answers_the_object_read(registry):
+    cloud = Cloud()
+    cloud.fail["tag"] = CloudError({"class": "Forbidden", "code": "AccessDenied", "message": "no tagging"})
+    response = _plain_create(_Plain(registry, cloud), tags=[{"Key": "k", "Value": "v"}])
+    assert [d.summary for d in response.diagnostics] == ["Forbidden: AccessDenied"]
+    state = from_dv(response.new_state)
+    assert state["Id"] == "id-1" and state["Name"] == "n"
+
+
+def test_plain_create_failing_before_it_made_anything_answers_a_null_state(registry):
+    cloud = Cloud()
+    cloud.fail["create"] = CloudError({"class": "Transient", "code": "InternalError", "message": "5xx"})
+    response = _plain_create(_Plain(registry, cloud))
+    assert [d.summary for d in response.diagnostics] == ["Transient: InternalError"]
+    assert from_dv(response.new_state) is None and not cloud.objects
 
 
 # ---------------------------------------------------------------------------- finding 10: plain LRO

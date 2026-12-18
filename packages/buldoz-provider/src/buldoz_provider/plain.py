@@ -713,19 +713,26 @@ class Provider(tf_grpc.ProviderServicer):
                     self._settle(self._call("update", instance=instance, type=spec.name, identifier=identifier,
                                             properties={k: props.get(k) for k in covers}, step=step["name"]), spec)
         except CloudError as exc:
-            view = self._call("read", instance=instance, type=spec.name, identifier=identifier)
-            return self._respond(spec, view, generated, wire, [_cloud_diag(exc)])
-        view = self._call("read", instance=instance, type=spec.name, identifier=identifier)
-        return self._respond(spec, view, generated, wire)
+            return self._made_state(spec, instance, identifier, generated, wire, [_cloud_diag(exc)])
+        return self._made_state(spec, instance, identifier, generated, wire, [])
 
     def _orphan_guard(self, spec, instance, exc: _LroTimeout, wire: str) -> tf.ApplyResourceChange.Response:
-        """A create past its timeout: the state Terraform keeps — the object as
-        read now, or only its identifier when it cannot be read yet."""
+        """A create past its timeout: the state Terraform keeps."""
+        return self._made_state(spec, instance, exc.identifier, None, wire, [_cloud_diag(exc)])
+
+    def _made_state(self, spec, instance, identifier: dict[str, Any], carry: dict[str, Any] | None, wire: str,
+              diags: list[tf.Diagnostic]) -> tf.ApplyResourceChange.Response:
+        """The state of an object a create made: as read now, or only its
+        identifier when it cannot be read (yet), with the read's error. Never
+        a null state: Terraform (and the engine's plain path) take a create
+        answering an error with a state as having made the object (tainted);
+        a null one would leave it outside state, created again on retry."""
         try:
-            view = self._call("read", instance=instance, type=spec.name, identifier=exc.identifier)
-        except CloudError:
-            view = {"properties": dict(exc.identifier)}
-        return self._respond(spec, view, None, wire, [_cloud_diag(exc)])
+            view = self._call("read", instance=instance, type=spec.name, identifier=identifier)
+        except CloudError as exc:
+            view = {"properties": dict(identifier)}
+            diags = [*diags, _cloud_diag(exc)]
+        return self._respond(spec, view, carry, wire, diags)
 
     def _update(self, spec, instance, prior, planned, config, wire) -> tf.ApplyResourceChange.Response:
         identifier = {k: prior.get(k) for k in spec.primary}
