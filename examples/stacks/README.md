@@ -18,11 +18,12 @@ plan), not a copy stored with the producer's outputs.
 ```sh
 export BULDOZ_PASSPHRASE=...
 aws ssm put-parameter --name /buldoz-examples/api-token --type SecureString --value s3cr3t   # Floci: --endpoint-url
-(cd network && bdz state init --kek passphrase && bdz state keys init && bdz apply --yes)
-(cd app && bdz state keys init && bdz apply --yes && bdz output)
-(cd app && bdz apply --destroy --yes) && (cd network && bdz apply --destroy --yes)
+(cd network && bdz state init --kek passphrase && bdz apply --yes)   # store keys + network's data key
+(cd app && bdz state keys init && bdz apply --yes && bdz output)       # app's data key
+(cd app && bdz destroy --yes) && (cd network && bdz destroy --yes)
 ```
 
-Known engine issue (docs/dx-audit.md): the secret inside the Lambda
-environment is reported as drift on every plan (`Plan: 1 revert`), and its
-observed value is stored in clear in the state and the plan files.
+Fixed in the engine on 2026-12-18 (docs/dx-audit.md E1): the secret inside
+the Lambda environment was reported as drift on every plan (`Plan: 1
+revert`), and its observed value stored in clear in the state and the plan
+files.

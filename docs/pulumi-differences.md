@@ -27,8 +27,8 @@ fn = aws.lambda_.Function(...)            # `lambda` is a keyword: `lambda_`
   | `queue.url` | `queue.queue_url` (or `queue.id`) |
   | `s3.BucketV2(bucket=)` | `s3.Bucket(bucket_name=)` |
   | `ec2.SecurityGroup(description=, ingress=[...], egress=[...])` | `group_description=`; rules are `ec2.SecurityGroupIngress` / `SecurityGroupEgress` resources (`group_id=sg.id`, `ip_protocol=`, `cidr_ip=`) |
-  | `iam.Role(assume_role_policy=json.dumps(doc), managed_policy_arns=[...])` | `assume_role_policy_document=doc` (a dict; JSON text is accepted too); attach policies with `iam.ManagedPolicy(roles=[role.role_name], policy_document=...)` |
-  | `lambda_.Function(name=, code=pulumi.FileArchive(...), vpc_config=...)` | `function_name=` (required: the identifier derives from it), `code={"zip_file": source}`; no VPC config yet |
+  | `iam.Role(assume_role_policy=json.dumps(doc), managed_policy_arns=[...])` | `assume_role_policy_document=doc` (a dict; JSON text is accepted too); `managed_policy_arns=[...]` and inline `policies=[{"policy_name": ..., "policy_document": ...}]` as in Pulumi, or an `iam.ManagedPolicy(roles=[role.role_name], policy_document=...)` |
+  | `lambda_.Function(name=, code=pulumi.FileArchive(...), vpc_config=...)` | `function_name=` (optional: autonamed like the other naming properties), `code={"zip_file": source}`, `vpc_config={"subnet_ids": [...], "security_group_ids": [...]}` |
   | `lambda_.Permission(function=fn.name, statement_id=)` | `function_name=fn.function_name`, `action=`, `principal=` |
   | `fn.name`, `role.name` | `fn.function_name`, `role.role_name` |
   | `ec2.Vpc` | `ec2.VPC` (`Vpc` works too) |
@@ -86,19 +86,26 @@ fn = aws.lambda_.Function(...)            # `lambda` is a keyword: `lambda_`
 - `StackReference("network-dev")` (Pulumi's `org/project/stack` is accepted:
   the last segment is the stack) reads the other stack's exports **live**
   (their current value, known at plan), from the same store.
-- `buldoz.log.info(...)` instead of `pulumi.log.info`.
+- `buldoz.log.info(...)` instead of `pulumi.log.info`. `bdz` shows the
+  records (`info` and up, `debug` with `-v`) and what the program prints as
+  `synth:` lines on stderr.
 
 ## CLI
 
 | Pulumi | Buldoz |
 |---|---|
 | `pulumi preview` | `bdz plan` (writes a plan file; `bdz apply <file>` applies exactly that) |
-| `pulumi up` | `bdz apply` (plan, confirm, apply; `--yes` to skip the question) |
-| `pulumi destroy` | `bdz apply --destroy` (or remove the resources from the program) |
+| `pulumi up` | `bdz apply` (plan, confirm, apply; `--yes` to skip the question); it ends with the stack's outputs |
+| `pulumi destroy` | `bdz destroy` (same as `bdz apply --destroy`; `--from-state` when the program no longer runs), or remove the resources from the program |
 | `pulumi stack output` | `bdz output` (evaluated now) |
 | `pulumi refresh` | `bdz refresh` (plans also observe) |
 | `pulumi stack init` | the stack is named in `buldoz.toml` (`stack = "app-{stage}"`) |
 
-A program with a Lambda function (inline code is write-only) or a secret
-needs store keys once: `BULDOZ_PASSPHRASE=… bdz state init --kek passphrase`
-then `bdz state keys init`, **before** the first plan.
+A plan file carries a Lambda function's inline code (write-only) or a
+sensitive literal only encrypted, with the store keys. The first `bdz plan`
+on a new local store creates them (passphrase KEK: `BULDOZ_PASSPHRASE`, or
+typed twice on a terminal); every later command needs the same passphrase.
+A store already used without keys gets them from
+`BULDOZ_PASSPHRASE=… bdz state init --kek passphrase`; a second project in
+a store that has keys, from `bdz state keys init`. `bdz apply` without a
+plan file needs none.
