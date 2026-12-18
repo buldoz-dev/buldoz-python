@@ -212,6 +212,10 @@ class Driver(Protocol):
     # the same shape naming no object (default: each value becomes ``kit-missing-<hex>``).
     # For providers whose API refuses malformed ids (an ARN) or whose test credentials
     # may only read some names, so the by_ids check gets NotFound, not a failed batch.
+    # optional ``equivalent(type_name, name, a, b) -> bool``: the two values of
+    # attribute ``name`` mean the same (a policy document with its principals in
+    # another order). An import has no earlier value to keep, so it may spell a
+    # value the cloud's way (default: exact equality).
 
     def samples(self) -> dict[str, Sample]:
         """Roles: ``tagged`` (provider-assigned id, tag on create), ``late_tag``
@@ -788,6 +792,14 @@ def plain_check_configure(kit: PlainKit) -> None:
     kit.configure()
 
 
+def _same_value(driver: Any, type_name: str, name: str, got: Any, want: Any) -> bool:
+    """Equal, or equivalent by the driver's optional ``equivalent`` hook."""
+    if got == want:
+        return True
+    same = getattr(driver, "equivalent", None)
+    return bool(same is not None and same(type_name, name, got, want))
+
+
 @_cleaning
 def plain_check_lifecycle(kit: PlainKit) -> None:
     """create → read → no-op plan → update → replace plan → import → list → delete."""
@@ -833,7 +845,8 @@ def plain_check_lifecycle(kit: PlainKit) -> None:
     imported_state = kit.value(imported.imported_resources[0].state, "resource", tf_type)
     for name, value in state.items():
         if not attributes[name].sensitive:
-            require(imported_state.get(name) == value, f"import: {name} = {imported_state.get(name)!r}, want {value!r}")
+            got = imported_state.get(name)
+            require(_same_value(kit.driver, sample.type, name, got, value), f"import: {name} = {got!r}, want {value!r}")
 
     if tf_type in kit.schema.list_resource_schemas:
         def listed() -> list[Any]:
