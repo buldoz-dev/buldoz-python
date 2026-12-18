@@ -2,7 +2,8 @@
 cloud: nested property paths, LROs (pending tags, plain-mode polling and
 timeout), integer identifiers, configured provider-computed values, natural
 keys that are not the identifier, a composite's tags step removing the owned
-tags a program dropped."""
+tags a program dropped and keeping the others (put-style tag writes), a tag
+call failing after a create naming the object it made."""
 
 from __future__ import annotations
 
@@ -69,10 +70,12 @@ def registry(tmp_path) -> Registry:
 class Cloud:
     """Objects in memory; ``pending`` ops answer Pending for ``polls`` polls."""
 
-    def __init__(self, pending: tuple[str, ...] = (), polls: int = 1):
+    def __init__(self, pending: tuple[str, ...] = (), polls: int = 1, put_tags: bool = False):
         self.objects: dict[str, dict[str, Any]] = {}
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.pending, self.polls = pending, polls
+        self.put_tags = put_tags  # the tags step replaces the whole tag set (S3 PutBucketTagging)
+        self.fail: dict[str, CloudError] = {}  # op -> the error its next call raises
         self._ops: dict[str, list[Any]] = {}
         self._ids = itertools.count(1)
 
@@ -90,6 +93,9 @@ class Cloud:
     def cloud(self, op: str, /, **params: Any) -> Any:
         params.pop("auth", None)
         self.calls.append((op, params))
+        key = f"{op}:{params['step']}" if params.get("step") else op
+        if key in self.fail:
+            raise self.fail.pop(key)
         if op == "config":
             return {"extension": True}
         if op == "create":
@@ -108,7 +114,7 @@ class Cloud:
         if op == "update":
             assert "Arn" not in (params["properties"].get("Secret") or {})
             props = dict(params["properties"])
-            if params.get("step") == "tags":  # a provider keeping the tags it does not know (AWS S3)
+            if params.get("step") == "tags" and not self.put_tags:  # a cloud merging the tags it is sent
                 tags = {t["Key"]: t["Value"] for t in self.objects[ident].get("Tags") or []}
                 tags.update({t["Key"]: t["Value"] for t in props.pop("Tags") or []})
                 props["Tags"] = [{"Key": k, "Value": v} for k, v in sorted(tags.items())]
@@ -267,13 +273,15 @@ def _bucket(cloud: Cloud, tags: dict[str, str]) -> None:
     cloud.objects["id-9"] = {"Id": "id-9", "Name": "b", "Tags": [{"Key": k, "Value": v} for k, v in tags.items()]}
 
 
-def _tags_step(ext: _Ext, applied: dict[str, str], wanted: dict[str, str]) -> pb.OperationResult:
+def _tags_step(ext: _Ext, applied: dict[str, str], wanted: dict[str, str],
+               owned: list[str] | None = None) -> pb.OperationResult:
     """An UPDATE of the composite's ``tags`` step: ``applied`` the tags the
-    previous apply wrote (prior.applied), ``wanted`` the program's now."""
+    previous apply wrote (prior.applied), ``wanted`` the program's now,
+    ``owned`` the engine's owned_tags (prior.owned_tags; None: not sent)."""
     kv = lambda tags: [{"Key": k, "Value": v} for k, v in tags.items()]  # noqa: E731
     request = pb.ApplyRequest(op=pb.ApplyRequest.UPDATE, type="fake:Bucket", backend=BACKEND, step="tags",
                               identifier=jv({"Id": "id-9"}), desired=jv({"Name": "b", "Tags": kv(wanted)}),
-                              prior=pb.Prior(applied=jv({"Name": "b", "Tags": kv(applied)})),
+                              prior=pb.Prior(applied=jv({"Name": "b", "Tags": kv(applied)}), owned_tags=owned or []),
                               ownership_tags={"buldoz:stack": "s"})
     return ext.Apply(request, None)
 
@@ -305,6 +313,74 @@ def test_pending_composite_tags_step_removes_the_dropped_tags_when_its_poll_fini
         result = _poll(ext, result.pending.lro_token, "fake:Bucket")
     assert result.WhichOneof("result") == "done", result
     assert _tags(cloud, "id-9") == {"buldoz:stack": "s", "foreign": "f"}
+
+
+def test_put_style_tags_step_keeps_foreign_tags(registry):
+    """Simulation finding F8: a tags step that writes the whole tag set
+    (put-style) sent the wanted tags only, so it removed the tags another
+    tool had added. It sends the object's tags now, without the owned keys
+    the program dropped (prior.owned_tags), plus the wanted ones."""
+    cloud = Cloud(put_tags=True)
+    _bucket(cloud, {"buldoz:stack": "s", "old": "x", "kept": "1", "foreign": "f"})
+    ext = _Ext(registry, cloud)
+    result = _tags_step(ext, applied={}, wanted={"kept": "2", "new": "n"}, owned=["buldoz:stack", "old", "kept"])
+    assert result.WhichOneof("result") == "done", result
+    assert _tags(cloud, "id-9") == {"buldoz:stack": "s", "kept": "2", "new": "n", "foreign": "f"}
+    assert [op for op, _ in cloud.calls if op != "config"] == ["read", "update"]  # one put, no untag
+
+
+def test_owned_tags_decide_what_a_tag_write_removes(registry):
+    """prior.owned_tags (03 § owned_tags) wins over prior.applied's tags: a key
+    the engine wrote (a marker rewritten by a move) is removed even when the
+    applied inputs no longer list it; a key it never wrote stays."""
+    cloud = Cloud(put_tags=True)
+    _bucket(cloud, {"buldoz:stack": "s", "gone": "x", "theirs": "t"})
+    ext = _Ext(registry, cloud)
+    _tags_step(ext, applied={"theirs": "t"}, wanted={}, owned=["buldoz:stack", "gone"])
+    assert _tags(cloud, "id-9") == {"buldoz:stack": "s", "theirs": "t"}
+    cloud = Cloud()  # separate tag API: tag/untag the difference
+    cloud.objects["id-9"] = {"Id": "id-9", "Name": "n", "Tags": [{"Key": "gone", "Value": "x"},
+                                                                 {"Key": "theirs", "Value": "t"}]}
+    _apply(_Ext(registry, cloud), pb.ApplyRequest.UPDATE, {"Name": "n"}, identifier=jv({"Id": "id-9"}),
+           prior=pb.Prior(applied=jv({"Name": "n"}), owned_tags=["buldoz:stack", "gone"]))
+    assert _tags(cloud, "id-9") == {"buldoz:stack": "s", "theirs": "t"}
+
+
+# ---------------------------------------------------------------------------- finding F5: tag after create
+
+
+@pytest.mark.parametrize("type_name, failing", [("fake:Db", "tag"), ("fake:Bucket", "update:tags")])
+def test_failed_tag_call_after_a_create_names_the_object(registry, type_name, failing):
+    """Simulation finding F5: a create-then-tag type's tag call fails after
+    the create made the object. The error carries its identifier
+    (``Error.identifier``): the engine keeps it, never creates a second one."""
+    cloud = Cloud()
+    cloud.fail[failing] = CloudError({"class": "Forbidden", "code": "AccessDenied", "message": "no tagging"})
+    ext = _Ext(registry, cloud)
+    request = pb.ApplyRequest(op=pb.ApplyRequest.CREATE, type=type_name, backend=BACKEND,
+                              desired=jv({"Name": "n"}), ownership_tags={"buldoz:stack": "s"})
+    result = ext.Apply(request, None)
+    assert result.WhichOneof("result") == "error"
+    assert result.error.raw.code == "AccessDenied"
+    assert from_jv(result.error.identifier) == {"Id": "id-1"}
+    assert cloud.objects["id-1"]["Name"] == "n"
+
+
+def test_failed_tag_call_after_a_pending_create_names_the_object(registry):
+    cloud = Cloud(pending=("create",), polls=0)
+    cloud.fail["tag"] = CloudError({"class": "Throttled", "code": "Throttling", "message": "slow down"})
+    ext = _Ext(registry, cloud)
+    result = _apply(ext, pb.ApplyRequest.CREATE, {"Name": "n"})
+    result = _poll(ext, result.pending.lro_token)
+    assert result.WhichOneof("result") == "error" and result.error.raw.code == "Throttling"
+    assert from_jv(result.error.identifier) == {"Id": "id-1"}
+
+
+def test_a_create_failing_before_it_made_anything_names_nothing(registry):
+    cloud = Cloud()
+    cloud.fail["create"] = CloudError({"class": "Transient", "code": "InternalError", "message": "5xx"})
+    result = _apply(_Ext(registry, cloud), pb.ApplyRequest.CREATE, {"Name": "n"})
+    assert result.WhichOneof("result") == "error" and not result.error.HasField("identifier")
 
 
 # ---------------------------------------------------------------------------- finding 10: plain LRO
