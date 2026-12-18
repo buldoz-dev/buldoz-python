@@ -19,7 +19,12 @@ codec profile, tag index), ``whoami``, ``create``, ``read``, ``update``,
 ``inventory``), ``poll``, ``find_by_token``, ``owned_types``, ``events``,
 ``put_secret``, ``get_secret``, ``secret_meta``, ``kms_wrap``,
 ``kms_unwrap``; each call may carry ``auth`` (``{phase, credentials}``, the
-caller: ``CloudSession``). Reads and mutations answer *views*
+caller: ``CloudSession``). A cloud whose ``config`` says ``update_applied``
+also gets ``applied`` on ``update``: the request's ``prior.applied`` when the
+engine knows it (HMACs for sensitive values), so a cloud that keeps the nested
+members of an object it is not sent tells one the program removed (in
+``applied``) from one it never named (05 § apply, Nested members); a cloud
+without the key never gets it. Reads and mutations answer *views*
 ``{pid, type, identifier, properties, etag, created_at, status}``;
 mutations ``{"done": view}`` or ``{"pending": {token, identifier}}``.
 Values cross the wire as JSON (``JsonValue``).
@@ -520,6 +525,7 @@ class Extension(pb_grpc.ExtensionServicer):
         etag = request.prior.etag or None
         applied = from_jv(request.prior.applied) or {}
         owned = self._owned(spec, request.prior)
+        handed = self._handed_applied(cloud, instance, applied)
         if spec.steps:  # composite: exactly one step per call
             covers = {str(p[0]) for s in spec.steps if s["name"] == step for p in s.get("covers", [])}
             props = {k: desired.get(k) for k in covers if k in desired or k in applied}
@@ -533,7 +539,7 @@ class Extension(pb_grpc.ExtensionServicer):
                                                 identifier=identifier), spec)
                 props[spec.tag_property] = tags_value(put_tags(current, owned, wanted_tags), spec)
             result = cloud.cloud("update", instance=instance, type=spec.name, identifier=identifier,
-                                 properties=props, step=step, etag=etag)
+                                 properties=props, step=step, etag=etag, applied=handed)
             # A cloud whose tag write merges instead (it keeps the keys it is
             # not sent) keeps the dropped ones too: they are removed after it.
             dropped = dropped_tags(owned, wanted_tags) if tags_step else []
@@ -549,7 +555,7 @@ class Extension(pb_grpc.ExtensionServicer):
             props[spec.tag_property] = tags_value(self._merged_tags(cloud, spec, instance, identifier, owned,
                                                                     wanted_tags), spec)
         result = cloud.cloud("update", instance=instance, type=spec.name, identifier=identifier,
-                             properties=props, etag=etag) if props else {"done": cloud.cloud(
+                             properties=props, etag=etag, applied=handed) if props else {"done": cloud.cloud(
                                  "read", instance=instance, type=spec.name, identifier=identifier)}
         if spec.tag_property and spec.tag_api == "separate":
             if "pending" in result:  # the Poll that sees the update finish syncs the tags
@@ -557,6 +563,20 @@ class Extension(pb_grpc.ExtensionServicer):
                     "identifier": identifier, "owned": owned, "wanted": wanted_tags}})
             result = self._sync_tags(cloud, spec, instance, identifier, owned, wanted_tags) or result
         return self._result(spec, result)
+
+    @staticmethod
+    def _handed_applied(cloud: CloudSession, instance: dict[str, Any],
+                        applied: dict[str, Any]) -> dict[str, Any] | None:
+        """What an update hands the cloud as ``applied`` (05 § apply, Nested
+        members): the engine's last applied inputs, for a cloud that keeps the
+        nested members it is not sent — present there and gone from the update
+        = removed by the program, never there = another's. None (not sent) when
+        unknown (after a rebuild or an import the engine sends it empty) or when
+        the cloud's ``config`` does not say ``update_applied`` (its ``update``
+        takes no such parameter)."""
+        if not applied or not cloud.cloud("config", instance=instance).get("update_applied"):
+            return None
+        return applied
 
     def _tag_created(self, cloud: CloudSession, spec: TypeSpec, instance: dict[str, Any], done: dict[str, Any],
                      wanted: dict[str, str]) -> pb.OperationResult:

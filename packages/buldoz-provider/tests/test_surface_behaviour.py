@@ -70,7 +70,9 @@ def registry(tmp_path) -> Registry:
 class Cloud:
     """Objects in memory; ``pending`` ops answer Pending for ``polls`` polls."""
 
-    def __init__(self, pending: tuple[str, ...] = (), polls: int = 1, put_tags: bool = False):
+    def __init__(self, pending: tuple[str, ...] = (), polls: int = 1, put_tags: bool = False,
+                 update_applied: bool = False):
+        self.update_applied = update_applied  # config: its update takes `applied`
         self.objects: dict[str, dict[str, Any]] = {}
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.pending, self.polls = pending, polls
@@ -97,7 +99,7 @@ class Cloud:
         if key in self.fail:
             raise self.fail.pop(key)
         if op == "config":
-            return {"extension": True}
+            return {"extension": True, **({"update_applied": True} if self.update_applied else {})}
         if op == "create":
             ident = f"id-{next(self._ids)}"
             props = dict(params["properties"])
@@ -344,6 +346,70 @@ def test_owned_tags_decide_what_a_tag_write_removes(registry):
     _apply(_Ext(registry, cloud), pb.ApplyRequest.UPDATE, {"Name": "n"}, identifier=jv({"Id": "id-9"}),
            prior=pb.Prior(applied=jv({"Name": "n"}), owned_tags=["buldoz:stack", "gone"]))
     assert _tags(cloud, "id-9") == {"buldoz:stack": "s", "theirs": "t"}
+
+
+# ---------------------------------------------------------------------------- nested members (O-20 of buldoz-aws)
+
+SECRET_HMAC = {"$t": "hmac", "k": "k1", "v": "0" * 64}
+
+
+def _updates(cloud: Cloud) -> list[dict[str, Any]]:
+    return [params for op, params in cloud.calls if op == "update"]
+
+
+def test_update_hands_the_cloud_the_prior_applied_inputs(registry):
+    """05 § apply, Nested members: a cloud that keeps the nested members it is
+    not sent tells one the program removed (in prior.applied) from one it
+    never named. Such a cloud says so (config ``update_applied``); its update
+    gets prior.applied as the engine sent it, HMACs included (only presence
+    counts); the properties sent are unchanged."""
+    cloud = Cloud(update_applied=True)
+    cloud.objects["id-9"] = {"Id": "id-9", "Name": "n", "Net": {"Cidr": "10.0.0.0/16", "Desc": "d"}}
+    applied = {"Name": "n", "Net": {"Cidr": "10.0.0.0/16", "Desc": "d"}, "Secret": {"Kms": SECRET_HMAC}}
+    result = _apply(_Ext(registry, cloud), pb.ApplyRequest.UPDATE, {"Name": "n", "Net": {"Cidr": "10.0.0.0/16"}},
+                    identifier=jv({"Id": "id-9"}), prior=pb.Prior(applied=jv(applied)))
+    assert result.WhichOneof("result") in ("done", "pending"), result
+    [update] = _updates(cloud)
+    assert update["applied"] == applied
+    assert update["properties"] == {"Name": "n", "Net": {"Cidr": "10.0.0.0/16"}, "Secret": None}
+
+
+@pytest.mark.parametrize("prior", [None, pb.Prior(), pb.Prior(applied=jv({}))])
+def test_update_without_applied_inputs_sends_none(registry, prior):
+    """After a rebuild or an import the engine knows no applied inputs
+    (applied_unknown) and sends prior.applied empty: the cloud gets no
+    ``applied`` and keeps every member it is not sent, as before."""
+    cloud = Cloud(update_applied=True)
+    cloud.objects["id-9"] = {"Id": "id-9", "Name": "n"}
+    extra = {"prior": prior} if prior is not None else {}
+    _apply(_Ext(registry, cloud), pb.ApplyRequest.UPDATE, {"Name": "m"}, identifier=jv({"Id": "id-9"}), **extra)
+    [update] = _updates(cloud)
+    assert "applied" not in update
+
+
+def test_a_cloud_that_does_not_say_update_applied_never_gets_it(registry):
+    """A cloud written before ``applied`` existed (its update takes no such
+    parameter) keeps working: without ``update_applied`` in its config it is
+    never sent."""
+    cloud = Cloud()
+    cloud.objects["id-9"] = {"Id": "id-9", "Name": "n"}
+    _apply(_Ext(registry, cloud), pb.ApplyRequest.UPDATE, {"Name": "m"}, identifier=jv({"Id": "id-9"}),
+           prior=pb.Prior(applied=jv({"Name": "n"})))
+    [update] = _updates(cloud)
+    assert "applied" not in update and update["properties"] == {"Name": "m"}
+
+
+def test_composite_step_update_hands_the_cloud_the_prior_applied_inputs(registry):
+    cloud = Cloud(update_applied=True)
+    cloud.objects["id-9"] = {"Id": "id-9", "Name": "b", "Net": {"Cidr": "10.0.0.0/16", "Desc": "d"}}
+    applied = {"Name": "b", "Net": {"Cidr": "10.0.0.0/16", "Desc": "d"}}
+    request = pb.ApplyRequest(op=pb.ApplyRequest.UPDATE, type="fake:Bucket", backend=BACKEND, step="net",
+                              identifier=jv({"Id": "id-9"}), desired=jv({"Name": "b", "Net": {"Cidr": "10.0.0.0/16"}}),
+                              prior=pb.Prior(applied=jv(applied)))
+    _Ext(registry, cloud).Apply(request, None)
+    [update] = _updates(cloud)
+    assert update["applied"] == applied and update["step"] == "net"
+    assert update["properties"] == {"Net": {"Cidr": "10.0.0.0/16"}}
 
 
 # ---------------------------------------------------------------------------- finding F5: tag after create
