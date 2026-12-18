@@ -1,0 +1,20 @@
+# examples/minimal: run against Floci or an AWS account (README.md).
+[project]
+name = "minimal"
+runtime = "python"
+entry = "main.py"
+stack = "minimal-{stage}"
+
+[config]
+stage = "dev"
+"aws:region" = "eu-west-3"
+"aws:account" = "000000000000"   # Floci's account; your account id on AWS
+
+[store]
+url = "sqlite:.buldoz/state.db"
+
+[registries]
+aws = "2026.12"
+
+[providers]
+aws = { source = "buldoz/aws" }

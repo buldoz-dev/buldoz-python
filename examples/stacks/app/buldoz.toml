@@ -1,0 +1,27 @@
+# examples/stacks/app: the consumer stack (README.md). Reads ../network's exports
+# from the shared store; takes a secret from SSM Parameter Store.
+[project]
+name = "orders"
+runtime = "python"
+entry = "main.py"
+stack = "orders-{stage}"
+
+[config]
+stage = "dev"
+network_stack = "network-dev"
+batch_size = 10
+api_token = { secret = "ssm:/buldoz-examples/api-token" }   # Config().require_secret("api_token")
+"aws:region" = "eu-west-3"
+"aws:account" = "000000000000"
+
+[store]
+url = "sqlite:../.buldoz/state.db"
+
+[registries]
+aws = "2026.12"
+
+[providers]
+aws = { source = "buldoz/aws" }
+
+[env.prod]
+config = { stage = "prod", network_stack = "network-prod", batch_size = 50 }

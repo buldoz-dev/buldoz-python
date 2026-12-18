@@ -1,0 +1,20 @@
+# examples/app: run against Floci or an AWS account (README.md).
+[project]
+name = "app"
+runtime = "python"
+entry = "main.py"
+stack = "app-{stage}"
+
+[config]
+stage = "dev"
+"aws:region" = "eu-west-3"
+"aws:account" = "000000000000"   # Floci's account; your account id on AWS
+
+[store]
+url = "sqlite:.buldoz/state.db"
+
+[registries]
+aws = "2026.12"
+
+[providers]
+aws = { source = "buldoz/aws" }

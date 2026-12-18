@@ -1,0 +1,22 @@
+# examples/stacks/network: the producer stack (README.md). Both stacks share one
+# store: a StackReference reads another stack of the same store.
+[project]
+name = "network"
+runtime = "python"
+entry = "main.py"
+stack = "network-{stage}"
+
+[config]
+stage = "dev"
+cidr_block = "10.20.0.0/16"
+"aws:region" = "eu-west-3"
+"aws:account" = "000000000000"   # Floci's account; your account id on AWS
+
+[store]
+url = "sqlite:../.buldoz/state.db"   # relative to this project: shared with ../app
+
+[registries]
+aws = "2026.12"
+
+[providers]
+aws = { source = "buldoz/aws" }
