@@ -87,3 +87,49 @@ def test_update_prior_applied_is_what_was_sent(monkeypatch):
     [create, update] = [r for r in stub.requests if r.op != pb.ApplyRequest.DELETE]
     assert from_jv(update.prior.applied) == from_jv(create.desired)  # no provider-set Id / Arn
     assert from_jv(update.prior.observed)["Arn"] == "arn:x"  # the read-back is the observed state
+
+
+class _Seen(Exception):
+    pass
+
+
+class PidStub(Stub):
+    """Its Done carries a pid, as check_create_and_observe requires."""
+
+    def _done(self, ident: str) -> pb.OperationResult:
+        result = super()._done(ident)
+        result.done.pid = "pid-" + ident
+        return result
+
+
+def _missing_id_sent(monkeypatch, kit: Kit) -> dict:
+    """The identifier check_create_and_observe asks by_ids for, besides the real one."""
+    seen: list = []
+
+    def observe(request):
+        seen.append([from_jv(i) for i in request.by_ids.identifiers])
+        raise _Seen
+    monkeypatch.setattr(kit, "observe", observe)
+    try:
+        contract_kit.check_create_and_observe(kit)
+    except _Seen:
+        pass
+    [[real, missing]] = seen
+    assert real == {"Id": "x"}
+    return missing
+
+
+def test_the_missing_identifier_defaults_to_a_kit_name(monkeypatch):
+    monkeypatch.setattr(contract_kit.time, "sleep", lambda _: None)
+    missing = _missing_id_sent(monkeypatch, _kit(PidStub()))
+    assert list(missing) == ["Id"] and missing["Id"].startswith("kit-missing-")
+
+
+def test_the_driver_shapes_the_missing_identifier(monkeypatch):
+    # an API refusing malformed ids (SNS wants an ARN) or credentials limited to some names
+    monkeypatch.setattr(contract_kit.time, "sleep", lambda _: None)
+    kit = _kit(PidStub())
+    calls: list = []
+    kit.driver.missing_identifier = lambda type_name, ident: calls.append((type_name, ident)) or {"Id": "arn:gone"}
+    assert _missing_id_sent(monkeypatch, kit) == {"Id": "arn:gone"}
+    assert calls == [("fake:T", {"Id": "x"})]

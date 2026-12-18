@@ -208,6 +208,10 @@ class Driver(Protocol):
     store_id: str  # encoded value of the managed-by marker
     # optional ``lag_s: float``: how long the provider's lists may miss an object
     # just created or retagged (default 0: lists are current)
+    # optional ``missing_identifier(type_name, identifier) -> dict``: an identifier of
+    # the same shape naming no object (default: each value becomes ``kit-missing-<hex>``).
+    # For providers whose API refuses malformed ids (an ARN) or whose test credentials
+    # may only read some names, so the by_ids check gets NotFound, not a failed batch.
 
     def samples(self) -> dict[str, Sample]:
         """Roles: ``tagged`` (provider-assigned id, tag on create), ``late_tag``
@@ -415,7 +419,10 @@ def check_create_and_observe(kit: Kit) -> None:
     stack = "kit-" + uuid.uuid4().hex[:6]
     sample, done = kit.create("tagged", stack, "net-a")
     require(done.pid and done.identifier.json, "create: Done needs pid and identifier")
-    missing = _jv({k: "kit-missing-" + uuid.uuid4().hex[:6] for k in _from_jv(done.identifier)})
+    identifier = _from_jv(done.identifier)
+    shape = getattr(kit.driver, "missing_identifier", None)
+    missing = _jv(shape(sample.type, identifier) if shape else
+                  {k: "kit-missing-" + uuid.uuid4().hex[:6] for k in identifier})
     results = kit.observe(
         pb.ObserveRequest(request_id=1, type=sample.type, by_ids=pb.ByIds(identifiers=[done.identifier, missing])))
     by_ids = _kinds(results[1], "observation")
