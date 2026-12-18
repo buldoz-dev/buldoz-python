@@ -133,3 +133,28 @@ def test_the_driver_shapes_the_missing_identifier(monkeypatch):
     kit.driver.missing_identifier = lambda type_name, ident: calls.append((type_name, ident)) or {"Id": "arn:gone"}
     assert _missing_id_sent(monkeypatch, kit) == {"Id": "arn:gone"}
     assert calls == [("fake:T", {"Id": "x"})]
+
+
+def test_import_accepts_an_equivalent_spelling_only_through_the_driver_hook():
+    """An import may spell a value the cloud's way (IAM's principal order): equal
+    for the kit only when the driver says the two values mean the same."""
+    from buldoz_provider.contract_kit import _same_value
+
+    iam = {"Statement": [{"Principal": {"Service": ["codebuild", "lambda"]}}]}
+    ours = {"Statement": [{"Principal": {"Service": ["lambda", "codebuild"]}}]}
+
+    class Exact:
+        pass
+
+    class Sorting:
+        @staticmethod
+        def equivalent(type_name, name, a, b):
+            assert (type_name, name) == ("AWS::IAM::Role", "assume_role_policy_document")
+            norm = lambda d: sorted(d["Statement"][0]["Principal"]["Service"])  # noqa: E731
+            return norm(a) == norm(b)
+
+    assert _same_value(Exact(), "AWS::IAM::Role", "assume_role_policy_document", ours, ours)
+    assert not _same_value(Exact(), "AWS::IAM::Role", "assume_role_policy_document", iam, ours)
+    assert _same_value(Sorting(), "AWS::IAM::Role", "assume_role_policy_document", iam, ours)
+    other = {"Statement": [{"Principal": {"Service": ["ec2"]}}]}
+    assert not _same_value(Sorting(), "AWS::IAM::Role", "assume_role_policy_document", other, ours)
