@@ -45,7 +45,7 @@ from .errors import CloudError
 from .gen.buldoz.v1 import extension_pb2 as pb
 from .gen.buldoz.v1 import extension_pb2_grpc as pb_grpc
 from .registry import Registry, TypeSpec, strip_paths
-from .tags import dropped_tags, tag_map, tags_in_format, tags_list
+from .tags import dropped_tags, put_tags, tag_map, tags_in_format, tags_list
 
 __all__ = ["CODECS", "PHASE_NAMES", "CloudClient", "CloudError", "CloudSession", "Extension", "error_pb",
            "from_jv", "instance_of", "jv", "path_of", "tags_dict", "tags_value", "ts"]
@@ -480,6 +480,13 @@ class Extension(pb_grpc.ExtensionServicer):
         props = {k: v for k, v in desired.items() if k not in spec.read_only and k != spec.tag_property}
         return strip_paths(props, spec.nested_read_only)
 
+    def _owned(self, spec: TypeSpec, prior: pb.Prior) -> list[str]:
+        """The tag keys the engine wrote before (03 § owned_tags): ``prior.owned_tags``,
+        else (an engine that does not send them) the keys of ``prior.applied``'s tags."""
+        if prior.owned_tags:
+            return sorted(prior.owned_tags)
+        return sorted(tag_map((from_jv(prior.applied) or {}).get(spec.tag_property or "")))
+
     def _apply(self, spec: TypeSpec, instance: dict[str, Any], request, cloud: CloudSession) -> pb.OperationResult:
         desired = from_jv(request.desired) or {}
         identifier = from_jv(request.identifier)
@@ -512,18 +519,24 @@ class Extension(pb_grpc.ExtensionServicer):
             raise CloudError({"class": "Invalid", "code": "BadOp", "message": f"op {request.op}"})
         etag = request.prior.etag or None
         applied = from_jv(request.prior.applied) or {}
+        owned = self._owned(spec, request.prior)
         if spec.steps:  # composite: exactly one step per call
             covers = {str(p[0]) for s in spec.steps if s["name"] == step for p in s.get("covers", [])}
             props = {k: desired.get(k) for k in covers if k in desired or k in applied}
             tags_step = bool(spec.tag_property) and spec.tag_property in covers
             if tags_step:
-                props[spec.tag_property] = tags_value(wanted_tags, spec)
+                # 05 § apply, Tags (simulation finding F8): the step writes the
+                # whole tag set (put-style, S3 PutBucketTagging); what it sends
+                # is the object's tags now, without the owned keys the program
+                # dropped, plus the wanted ones: another tool's tags survive.
+                current = tags_dict(cloud.cloud("read", instance=instance, type=spec.name,
+                                                identifier=identifier), spec)
+                props[spec.tag_property] = tags_value(put_tags(current, owned, wanted_tags), spec)
             result = cloud.cloud("update", instance=instance, type=spec.name, identifier=identifier,
                                  properties=props, step=step, etag=etag)
-            # The step sends the tags wanted; a provider that keeps the tags it
-            # does not know (foreign tags survive) keeps the dropped ones too:
-            # the keys a previous apply wrote and the program dropped go here.
-            dropped = dropped_tags(applied.get(spec.tag_property), wanted_tags) if tags_step else []
+            # A cloud whose tag write merges instead (it keeps the keys it is
+            # not sent) keeps the dropped ones too: they are removed after it.
+            dropped = dropped_tags(owned, wanted_tags) if tags_step else []
             if not dropped:
                 return self._result(spec, result)
             if "pending" in result:  # the Poll that sees the step finish removes them
@@ -533,7 +546,7 @@ class Extension(pb_grpc.ExtensionServicer):
         for key in self._writable(spec, applied):
             props.setdefault(key, None)  # removed from config → back to default (03 § three-way diff)
         if spec.tag_api == "inline" and spec.tag_property:
-            props[spec.tag_property] = tags_value(self._merged_tags(cloud, spec, instance, identifier, applied,
+            props[spec.tag_property] = tags_value(self._merged_tags(cloud, spec, instance, identifier, owned,
                                                                     wanted_tags), spec)
         result = cloud.cloud("update", instance=instance, type=spec.name, identifier=identifier,
                              properties=props, etag=etag) if props else {"done": cloud.cloud(
@@ -541,26 +554,36 @@ class Extension(pb_grpc.ExtensionServicer):
         if spec.tag_property and spec.tag_api == "separate":
             if "pending" in result:  # the Poll that sees the update finish syncs the tags
                 return self._result(spec, result, then={"sync_tags": {
-                    "identifier": identifier, "applied": tag_map(applied.get(spec.tag_property)),
-                    "wanted": wanted_tags}})
-            result = self._sync_tags(cloud, spec, instance, identifier, applied, wanted_tags) or result
+                    "identifier": identifier, "owned": owned, "wanted": wanted_tags}})
+            result = self._sync_tags(cloud, spec, instance, identifier, owned, wanted_tags) or result
         return self._result(spec, result)
 
     def _tag_created(self, cloud: CloudSession, spec: TypeSpec, instance: dict[str, Any], done: dict[str, Any],
                      wanted: dict[str, str]) -> pb.OperationResult:
+        """Tag the object a create just made. A tag call that fails leaves the
+        object made and untagged: the error names it (``Error.identifier``,
+        05 § apply, simulation finding F5), so the engine keeps it and tags it
+        again rather than creating a second one — for a type without client
+        token, natural key or derived identity, nothing else could find it."""
         generated = done.get("generated")
         ident = done["identifier"]
-        if spec.steps:
-            tagged = cloud.cloud("update", instance=instance, type=spec.name, identifier=ident,
-                                 properties={spec.tag_property: tags_value(wanted, spec)}, step="tags")
-        else:
-            tagged = cloud.cloud("tag", instance=instance, type=spec.name, identifier=ident, tags=tags_list(wanted))
+        try:
+            if spec.steps:
+                tagged = cloud.cloud("update", instance=instance, type=spec.name, identifier=ident,
+                                     properties={spec.tag_property: tags_value(wanted, spec)}, step="tags")
+            else:
+                tagged = cloud.cloud("tag", instance=instance, type=spec.name, identifier=ident,
+                                     tags=tags_list(wanted))
+        except CloudError as exc:
+            err = error_pb(exc)
+            err.identifier.CopyFrom(jv(ident))
+            return pb.OperationResult(error=err)
         return self._done(spec, tagged["done"], generated)
 
-    def _merged_tags(self, cloud: CloudSession, spec, instance, identifier, applied, wanted) -> dict[str, str]:
-        """Foreign tags survive: only keys we applied before and no longer want go away (03)."""
+    def _merged_tags(self, cloud: CloudSession, spec, instance, identifier, owned, wanted) -> dict[str, str]:
+        """Foreign tags survive: only keys we wrote before and no longer want go away (03)."""
         current = tags_dict(cloud.cloud("read", instance=instance, type=spec.name, identifier=identifier), spec)
-        dropped = set(dropped_tags(applied.get(spec.tag_property), wanted))
+        dropped = set(dropped_tags(owned, wanted))
         return {**{k: v for k, v in current.items() if k not in dropped}, **wanted}
 
     def _untag_dropped(self, cloud: CloudSession, spec, instance, identifier, result: dict[str, Any],
@@ -574,9 +597,9 @@ class Extension(pb_grpc.ExtensionServicer):
             return result
         return cloud.cloud("untag", instance=instance, type=spec.name, identifier=identifier, keys=keys)
 
-    def _sync_tags(self, cloud: CloudSession, spec, instance, identifier, applied, wanted) -> dict[str, Any] | None:
+    def _sync_tags(self, cloud: CloudSession, spec, instance, identifier, owned, wanted) -> dict[str, Any] | None:
         current = tags_dict(cloud.cloud("read", instance=instance, type=spec.name, identifier=identifier), spec)
-        dropped = sorted(set(dropped_tags(applied.get(spec.tag_property), wanted)) & set(current))
+        dropped = sorted(set(dropped_tags(owned, wanted)) & set(current))
         changed = {k: v for k, v in wanted.items() if current.get(k) != v}
         result = None
         if dropped:
@@ -604,8 +627,8 @@ class Extension(pb_grpc.ExtensionServicer):
                 return self._result(spec, self._untag_dropped(cloud, spec, instance, untag["identifier"], result,
                                                               untag["keys"]))
             sync = then["sync_tags"]
-            applied = {spec.tag_property: tags_list(sync["applied"])}
-            result = self._sync_tags(cloud, spec, instance, sync["identifier"], applied, sync["wanted"]) or result
+            owned = sync["owned"] if "owned" in sync else list(sync.get("applied") or {})  # a token of an older SDK
+            result = self._sync_tags(cloud, spec, instance, sync["identifier"], owned, sync["wanted"]) or result
             return self._result(spec, result)
         except CloudError as exc:
             return pb.OperationResult(error=error_pb(exc))

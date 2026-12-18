@@ -62,7 +62,7 @@ class BackendConfig(_message.Message):
     def __init__(self, backend_id: _Optional[str] = ..., config: _Optional[_Union[JsonValue, _Mapping]] = ...) -> None: ...
 
 class Error(_message.Message):
-    __slots__ = ("message", "path", "raw", "correlation_id", "retry_after", "refresh_credentials")
+    __slots__ = ("message", "path", "raw", "correlation_id", "retry_after", "refresh_credentials", "identifier")
     class Class(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
         __slots__ = ()
         CLASS_UNSPECIFIED: _ClassVar[Error.Class]
@@ -107,13 +107,15 @@ class Error(_message.Message):
     CORRELATION_ID_FIELD_NUMBER: _ClassVar[int]
     RETRY_AFTER_FIELD_NUMBER: _ClassVar[int]
     REFRESH_CREDENTIALS_FIELD_NUMBER: _ClassVar[int]
+    IDENTIFIER_FIELD_NUMBER: _ClassVar[int]
     message: str
     path: AttributePath
     raw: Error.Raw
     correlation_id: str
     retry_after: _duration_pb2.Duration
     refresh_credentials: bool
-    def __init__(self, message: _Optional[str] = ..., path: _Optional[_Union[AttributePath, _Mapping]] = ..., raw: _Optional[_Union[Error.Raw, _Mapping]] = ..., correlation_id: _Optional[str] = ..., retry_after: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., refresh_credentials: _Optional[bool] = ..., **kwargs) -> None: ...
+    identifier: JsonValue
+    def __init__(self, message: _Optional[str] = ..., path: _Optional[_Union[AttributePath, _Mapping]] = ..., raw: _Optional[_Union[Error.Raw, _Mapping]] = ..., correlation_id: _Optional[str] = ..., retry_after: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., refresh_credentials: _Optional[bool] = ..., identifier: _Optional[_Union[JsonValue, _Mapping]] = ..., **kwargs) -> None: ...
 
 class DescribeRequest(_message.Message):
     __slots__ = ()
@@ -528,16 +530,18 @@ class ApplyRequest(_message.Message):
     def __init__(self, phase: _Optional[_Union[Phase, str]] = ..., backend: _Optional[_Union[BackendConfig, _Mapping]] = ..., op: _Optional[_Union[ApplyRequest.Op, str]] = ..., step: _Optional[str] = ..., type: _Optional[str] = ..., identifier: _Optional[_Union[JsonValue, _Mapping]] = ..., desired: _Optional[_Union[JsonValue, _Mapping]] = ..., prior: _Optional[_Union[Prior, _Mapping]] = ..., ownership_tags: _Optional[_Mapping[str, str]] = ..., client_token: _Optional[str] = ..., deadline: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class Prior(_message.Message):
-    __slots__ = ("applied", "observed", "private", "etag")
+    __slots__ = ("applied", "observed", "private", "etag", "owned_tags")
     APPLIED_FIELD_NUMBER: _ClassVar[int]
     OBSERVED_FIELD_NUMBER: _ClassVar[int]
     PRIVATE_FIELD_NUMBER: _ClassVar[int]
     ETAG_FIELD_NUMBER: _ClassVar[int]
+    OWNED_TAGS_FIELD_NUMBER: _ClassVar[int]
     applied: JsonValue
     observed: JsonValue
     private: bytes
     etag: str
-    def __init__(self, applied: _Optional[_Union[JsonValue, _Mapping]] = ..., observed: _Optional[_Union[JsonValue, _Mapping]] = ..., private: _Optional[bytes] = ..., etag: _Optional[str] = ...) -> None: ...
+    owned_tags: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, applied: _Optional[_Union[JsonValue, _Mapping]] = ..., observed: _Optional[_Union[JsonValue, _Mapping]] = ..., private: _Optional[bytes] = ..., etag: _Optional[str] = ..., owned_tags: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class PollRequest(_message.Message):
     __slots__ = ("phase", "backend", "type", "lro_token", "deadline")
