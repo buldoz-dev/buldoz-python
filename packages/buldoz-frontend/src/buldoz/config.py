@@ -13,6 +13,12 @@ from typing import Any
 
 from ._program import BuldozError
 
+
+def _origin() -> dict[str, Any] | None:
+    from .origin import capture
+
+    return capture()[0]
+
 __all__ = ["Config", "ConfigMissingError", "get_project", "get_stack"]
 
 
@@ -52,7 +58,8 @@ class Config:
     def _plain(self, key: str) -> tuple[bool, Any]:
         found, value = self._raw(key)
         if found and isinstance(value, dict) and set(value) == {"secret"}:
-            raise BuldozError(f"config {self._full(key)!r} is a secret: use require_secret()/get_secret()")
+            raise BuldozError(f"config {self._full(key)!r} is a secret: use require_secret()/get_secret()",
+                              _origin())
         return found, value
 
     # ------------------------------------------------------------------ getters
@@ -64,21 +71,21 @@ class Config:
     def require(self, key: str) -> Any:
         found, value = self._plain(key)
         if not found:
-            raise ConfigMissingError(
-                f"missing required configuration {self._full(key)!r} (buldoz.toml [config] or -c {self._full(key)}=…)"
-            )
+            raise ConfigMissingError(f"missing required configuration {self._full(key)!r} "
+                                     f"(buldoz.toml [config] or -c {self._full(key)}=…)", _origin())
         return value
 
     def _typed(self, key: str, required: bool, default: Any, convert: Any, kind: str) -> Any:
         found, value = self._plain(key)
         if not found:
             if required:
-                raise ConfigMissingError(f"missing required configuration {self._full(key)!r}")
+                raise ConfigMissingError(f"missing required configuration {self._full(key)!r} "
+                                         f"(buldoz.toml [config] or -c {self._full(key)}=…)", _origin())
             return default
         try:
             return convert(value)
         except (TypeError, ValueError):
-            raise BuldozError(f"configuration {self._full(key)!r} is not {kind}: {value!r}") from None
+            raise BuldozError(f"configuration {self._full(key)!r} is not {kind}: {value!r}", _origin()) from None
 
     def get_int(self, key: str, default: int | None = None) -> int | None:
         return self._typed(key, False, default, int, "an integer")
@@ -111,9 +118,8 @@ class Config:
         if not found:
             return None
         if not (isinstance(value, dict) and isinstance(value.get("secret"), str)):
-            raise BuldozError(
-                f"config {self._full(key)!r} is not a secret ref: write it {{ secret = \"ssm:/…\" }} in buldoz.toml"
-            )
+            raise BuldozError(f"config {self._full(key)!r} is not a secret ref: write it "
+                              f"{{ secret = \"ssm:/…\" }} in buldoz.toml", _origin())
         from .output import secret_ref
 
         return secret_ref(value["secret"])
@@ -121,7 +127,7 @@ class Config:
     def require_secret(self, key: str) -> Any:
         value = self.get_secret(key)
         if value is None:
-            raise ConfigMissingError(f"missing required secret configuration {self._full(key)!r}")
+            raise ConfigMissingError(f"missing required secret configuration {self._full(key)!r}", _origin())
         return value
 
 

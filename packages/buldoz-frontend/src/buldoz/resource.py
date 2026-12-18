@@ -521,9 +521,18 @@ class Resource:
         if len(address) > 256:
             raise BuldozError(f"address {address!r} is longer than 256 characters", origin)
         if address in state.resources:
-            first = state.resources[address]._origin
+            first_resource = state.resources[address]
+            first = first_resource._origin
+            hint = ""
+            if first_resource._info.type_name != info.type_name:
+                # Pulumi's URN holds the type, so a role and a function can both be "worker" there.
+                from ._hints import camel_to_snake
+
+                suggestion = f"{resource_name}-{camel_to_snake(info.type_name.rsplit(':', 1)[-1]).replace('_', '-')}"
+                hint = f"; an address does not include the type (unlike a Pulumi URN): name this one e.g. {suggestion!r}"
             raise BuldozError(
-                f"address {address!r} is declared twice (first at {first.get('file')}:{first.get('line')})", origin
+                f"address {address!r} is declared twice (first at {first.get('file')}:{first.get('line')}, "
+                f"{first_resource._info.type_name}){hint}", origin
             )
         self._name, self._key, self._address, self._origin = resource_name, key, address, origin
 

@@ -272,3 +272,19 @@ def test_traced_json_dumps_into_a_string_property(run):
     assert value["$t"] == "interp" and value["parts"][0] == '{"vpc": "' and value["parts"][-1] == '"}'
     assert value["parts"][1]["$t"] == "cel"
     assert value["parts"][1]["env"] == {"v": {"$t": "ref", "address": "vpc", "path": ["VpcId"]}}
+
+
+def test_same_name_for_two_types_says_addresses_have_no_type(run):
+    with pytest.raises(BuldozError, match=r"address 'worker' is declared twice \(first at main.py:5, "
+                                          r"aws:AWS::IAM::Role\); an address does not include the type .* "
+                                          r"'worker-function'"):
+        run("""
+            role = aws.iam.Role("worker", assume_role_policy_document={})
+            aws.lambda_.Function("worker", function_name="w", role=role.arn)
+        """)
+
+
+def test_config_errors_have_the_origin(run):
+    with pytest.raises(BuldozError, match=r"missing required configuration 'stage' \(buldoz.toml \[config\]") as caught:
+        run('buldoz.Config().require("stage")')
+    assert caught.value.origin == {"file": "main.py", "line": 4}
