@@ -1,7 +1,8 @@
 """The registry-driven surfaces (``extension``, ``plain``) on a small in-memory
 cloud: nested property paths, LROs (pending tags, plain-mode polling and
 timeout), integer identifiers, configured provider-computed values, natural
-keys that are not the identifier."""
+keys that are not the identifier, a composite's tags step removing the owned
+tags a program dropped."""
 
 from __future__ import annotations
 
@@ -56,8 +57,12 @@ def registry(tmp_path) -> Registry:
     numbered["schema"]["properties"]["Num"] = {"type": "integer"}
     numbered["read_only"] = [["Num"]]
     numbered["names"]["/Num"] = "num"
+    bucket = _entry("fake:Bucket", composite={"steps": [
+        {"name": "create", "op": "create", "covers": [["Name"]]},
+        {"name": "tags", "covers": [["Tags"]]},
+        {"name": "net", "covers": [["Net"]]}], "delete_steps": [{"name": "delete"}]})
     write_bundle(tmp_path, ns="fake", version="1", entries=[
-        _entry("fake:Db", lro=["create", "update"], timeouts={"create": "PT2S"}), numbered])
+        _entry("fake:Db", lro=["create", "update"], timeouts={"create": "PT2S"}), numbered, bucket])
     return Registry(tmp_path)
 
 
@@ -102,7 +107,12 @@ class Cloud:
             return self.view(ident)
         if op == "update":
             assert "Arn" not in (params["properties"].get("Secret") or {})
-            self.objects[ident].update(params["properties"])
+            props = dict(params["properties"])
+            if params.get("step") == "tags":  # a provider keeping the tags it does not know (AWS S3)
+                tags = {t["Key"]: t["Value"] for t in self.objects[ident].get("Tags") or []}
+                tags.update({t["Key"]: t["Value"] for t in props.pop("Tags") or []})
+                props["Tags"] = [{"Key": k, "Value": v} for k, v in sorted(tags.items())]
+            self.objects[ident].update(props)
             return self._finish("update", ident)
         if op == "tag":
             tags = {t["Key"]: t["Value"] for t in self.objects[ident].get("Tags") or []}
@@ -152,8 +162,8 @@ def _apply(ext: _Ext, op: int, desired: dict[str, Any], **extra: Any) -> pb.Oper
     return ext.Apply(request, None)
 
 
-def _poll(ext: _Ext, token: str) -> pb.OperationResult:
-    return ext.Poll(pb.PollRequest(type="fake:Db", backend=BACKEND, lro_token=token), None)
+def _poll(ext: _Ext, token: str, type_name: str = "fake:Db") -> pb.OperationResult:
+    return ext.Poll(pb.PollRequest(type=type_name, backend=BACKEND, lro_token=token), None)
 
 
 def _tags(cloud: Cloud, ident: str) -> dict[str, str]:
@@ -248,6 +258,53 @@ def test_foreign_tokens_pass_through_poll(registry):
     assert _poll(ext, inner).WhichOneof("result") == "done"  # a cloud token as is: polled as is
     assert _poll(ext, "bdzlro1:%%%").error.raw.code == "BadLroToken"
     assert result.pending.lro_token != inner
+
+
+# ---------------------------------------------------------------------------- composite tags step
+
+
+def _bucket(cloud: Cloud, tags: dict[str, str]) -> None:
+    cloud.objects["id-9"] = {"Id": "id-9", "Name": "b", "Tags": [{"Key": k, "Value": v} for k, v in tags.items()]}
+
+
+def _tags_step(ext: _Ext, applied: dict[str, str], wanted: dict[str, str]) -> pb.OperationResult:
+    """An UPDATE of the composite's ``tags`` step: ``applied`` the tags the
+    previous apply wrote (prior.applied), ``wanted`` the program's now."""
+    kv = lambda tags: [{"Key": k, "Value": v} for k, v in tags.items()]  # noqa: E731
+    request = pb.ApplyRequest(op=pb.ApplyRequest.UPDATE, type="fake:Bucket", backend=BACKEND, step="tags",
+                              identifier=jv({"Id": "id-9"}), desired=jv({"Name": "b", "Tags": kv(wanted)}),
+                              prior=pb.Prior(applied=jv({"Name": "b", "Tags": kv(applied)})),
+                              ownership_tags={"buldoz:stack": "s"})
+    return ext.Apply(request, None)
+
+
+def test_composite_tags_step_removes_the_owned_tags_the_program_dropped(registry):
+    """The provider keeps tags it does not know (foreign tags survive the
+    step): the owned keys the program dropped (in prior.applied, no longer
+    wanted) are removed after it — never a foreign key, never an ``aws:`` one."""
+    cloud = Cloud()
+    _bucket(cloud, {"buldoz:stack": "s", "old": "x", "kept": "1", "foreign": "f", "aws:cloudformation:id": "c"})
+    ext = _Ext(registry, cloud)
+    result = _tags_step(ext, applied={"old": "x", "kept": "1", "aws:cloudformation:id": "c"},
+                        wanted={"kept": "2"})
+    assert result.WhichOneof("result") == "done", result
+    assert _tags(cloud, "id-9") == {"buldoz:stack": "s", "kept": "2", "foreign": "f", "aws:cloudformation:id": "c"}
+    assert [params["keys"] for op, params in cloud.calls if op == "untag"] == [["old"]]
+    assert {t["Key"] for t in from_jv(result.done.properties.value)["Tags"]} == {
+        "buldoz:stack", "kept", "foreign", "aws:cloudformation:id"}
+
+
+def test_pending_composite_tags_step_removes_the_dropped_tags_when_its_poll_finishes(registry):
+    cloud = Cloud(pending=("update",), polls=1)
+    _bucket(cloud, {"buldoz:stack": "s", "old": "x", "foreign": "f"})
+    ext = _Ext(registry, cloud)
+    result = _tags_step(ext, applied={"old": "x"}, wanted={})
+    assert result.WhichOneof("result") == "pending"
+    assert "old" in _tags(cloud, "id-9")  # not before the step is done
+    while result.WhichOneof("result") == "pending":
+        result = _poll(ext, result.pending.lro_token, "fake:Bucket")
+    assert result.WhichOneof("result") == "done", result
+    assert _tags(cloud, "id-9") == {"buldoz:stack": "s", "foreign": "f"}
 
 
 # ---------------------------------------------------------------------------- finding 10: plain LRO

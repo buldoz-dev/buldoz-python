@@ -6,7 +6,10 @@ from __future__ import annotations
 
 from typing import Any
 
-__all__ = ["tag_map", "tags_in_format", "tags_list"]
+__all__ = ["dropped_tags", "tag_map", "tags_in_format", "tags_list"]
+
+# Keys the cloud reserves (AWS: ``aws:cloudformation:stack-name``…): never written, never removed.
+RESERVED_PREFIX = "aws:"
 
 
 def tag_map(value: Any) -> dict[str, str]:
@@ -24,3 +27,14 @@ def tags_list(tags: dict[str, str]) -> list[dict[str, str]]:
 def tags_in_format(tags: dict[str, str], tag_format: str | None) -> Any:
     """``{k: v}`` as a tag property value: a map for ``map``, else ``list_kv``."""
     return dict(sorted(tags.items())) if tag_format == "map" else tags_list(tags)
+
+
+def dropped_tags(applied: Any, wanted: dict[str, str]) -> list[str]:
+    """The tag keys to remove from an object: those the previous apply wrote
+    (``applied``, the request's ``prior.applied`` tag property, in either
+    format) that the program no longer wants (engine 03 § owned_tags: "an
+    owned tag removed from the program is removed from the object"). Never a
+    key the engine did not write (a foreign tag survives), never a key the
+    cloud reserves (``aws:``)."""
+    return sorted(k for k in tag_map(applied)
+                  if k not in wanted and not k.lower().startswith(RESERVED_PREFIX))
