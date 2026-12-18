@@ -100,7 +100,7 @@ def test_stubs_compile_for_keyword_services_and_odd_descriptions(tmp_path, bundl
     assert docs["Bucket"] == 'Ends with a backslash \\ and """quotes'
     assert docs["BucketPolicy"] == "nul \x00, bell \x07, \\x41 and "  # first line: U+2028 ends it
     lam = (tmp_path / "typings" / "buldoz" / "providers" / "aws" / "lambda_.pyi").read_text()
-    assert "key_: Input[str] | None = None" in lam and "lambda_: Input[str] | None = None" in lam
+    assert "key_: _Input[str] | None = None" in lam and "lambda_: _Input[str] | None = None" in lam
     assert "from . import lambda_ as lambda_" in (tmp_path / "typings" / "buldoz" / "providers" / "aws"
                                                   / "__init__.pyi").read_text()
 
@@ -133,7 +133,8 @@ def _typed_entries() -> list[dict]:
     queue["ownership"].update(tag_property=["Tags"], tag_format="list_kv", tag_on_create=True, tag_api="inline")
     vpc = _entry("aws:AWS::EC2::VPC", {"Name": "name", "InstanceTenancy": "instance_tenancy"})
     vpc["schema"]["properties"]["InstanceTenancy"]["enum"] = ["default", "dedicated"]
-    return [queue, vpc]
+    shadow = _entry("aws:AWS::SQS::Input", {"Name": "name"})  # MediaLive has a class `Input`
+    return [queue, vpc, shadow]
 
 
 def test_stubs_are_typed_from_the_schema(tmp_path):
@@ -145,15 +146,15 @@ def test_stubs_are_typed_from_the_schema(tmp_path):
     write_bundle(tmp_path / "bundle", ns="aws", version="0", entries=_typed_entries())
     write_stubs({"aws": str(tmp_path / "bundle")}, tmp_path / "typings")
     sqs = (tmp_path / "typings" / "buldoz" / "providers" / "aws" / "sqs.pyi").read_text("utf-8")
-    assert "class QueueRedrivePolicyArgs(TypedDict, total=False):\n    dead_letter_target_arn: Input[str]\n" in sqs
-    assert "    visibility_timeout: Output[int]\n" in sqs and "    id: Output[str]\n" in sqs
-    assert "visibility_timeout: Input[int] | None = None" in sqs
-    assert "tags: Input[Mapping[str, Input[str]]] | Input[Sequence[Input[QueueTagArgs]]] | None = None" in sqs
-    assert "args: QueueArgs | Mapping[str, Any] | None = None" in sqs
+    assert "class QueueRedrivePolicyArgs(_TypedDict, total=False):\n    dead_letter_target_arn: _Input[str]\n" in sqs
+    assert "    visibility_timeout: _Output[int]\n" in sqs and "    id: _Output[str]\n" in sqs
+    assert "visibility_timeout: _Input[int] | None = None" in sqs
+    assert "tags: _Input[_Mapping[str, _Input[str]]] | _Input[_Sequence[_Input[QueueTagArgs]]] | None = None" in sqs
+    assert "args: QueueArgs | _Mapping[str, _Any] | None = None" in sqs
     assert "**props" not in sqs
-    assert "queue_url: Input" not in sqs and "    queue_url: Output[str]\n" in sqs  # read-only: attribute only
+    assert "queue_url: _Input" not in sqs and "    queue_url: _Output[str]\n" in sqs  # read-only: attribute only
     ec2 = (tmp_path / "typings" / "buldoz" / "providers" / "aws" / "ec2.pyi").read_text("utf-8")
-    assert "instance_tenancy: Input[Literal['default', 'dedicated']] | None = None" in ec2
+    assert "instance_tenancy: _Input[_Literal['default', 'dedicated']] | None = None" in ec2
     assert "\nVpc = VPC\n" in ec2
     assert [pulumi_class_name(n) for n in ("VPC", "DBInstance", "VPCGatewayAttachment", "Bucket", "EIP")] == [
         "Vpc", "DbInstance", "VpcGatewayAttachment", "Bucket", "Eip"]
