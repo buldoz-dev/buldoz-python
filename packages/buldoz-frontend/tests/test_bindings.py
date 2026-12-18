@@ -100,7 +100,7 @@ def test_stubs_compile_for_keyword_services_and_odd_descriptions(tmp_path, bundl
     assert docs["Bucket"] == 'Ends with a backslash \\ and """quotes'
     assert docs["BucketPolicy"] == "nul \x00, bell \x07, \\x41 and "  # first line: U+2028 ends it
     lam = (tmp_path / "typings" / "buldoz" / "providers" / "aws" / "lambda_.pyi").read_text()
-    assert "key_: Any = ..." in lam and "lambda_: Any = ..." in lam
+    assert "key_: _Input[str] | None = None" in lam and "lambda_: _Input[str] | None = None" in lam
     assert "from . import lambda_ as lambda_" in (tmp_path / "typings" / "buldoz" / "providers" / "aws"
                                                   / "__init__.pyi").read_text()
 
@@ -116,3 +116,49 @@ def test_stubs_module_runs_as_the_engine_calls_it(tmp_path, bundle):
                           capture_output=True, text=True, check=True)
     written = json.loads(proc.stdout.strip().splitlines()[-1])
     assert sorted(written) == sorted(str(p) for p in out.rglob("*.pyi")) and len(written) == 4
+
+
+def _typed_entries() -> list[dict]:
+    queue = _entry("aws:AWS::SQS::Queue", {"QueueName": "queue_name", "QueueUrl": "queue_url"})
+    props = queue["schema"]["properties"]
+    props["VisibilityTimeout"] = {"type": "integer"}
+    props["RedrivePolicy"] = {"type": "object", "properties": {"deadLetterTargetArn": {"type": "string"}}}
+    props["Tags"] = {"type": "array", "items": {"$ref": "#/definitions/Tag"}}
+    queue["schema"]["definitions"] = {"Tag": {"type": "object", "properties": {"Key": {"type": "string"},
+                                                                                 "Value": {"type": "string"}}}}
+    queue["names"].update({"/VisibilityTimeout": "visibility_timeout", "/RedrivePolicy": "redrive_policy",
+                           "/RedrivePolicy/deadLetterTargetArn": "dead_letter_target_arn", "/Tags": "tags",
+                           "/Tags/*/Key": "key", "/Tags/*/Value": "value"})
+    queue["read_only"] = [["QueueUrl"]]
+    queue["ownership"].update(tag_property=["Tags"], tag_format="list_kv", tag_on_create=True, tag_api="inline")
+    vpc = _entry("aws:AWS::EC2::VPC", {"Name": "name", "InstanceTenancy": "instance_tenancy"})
+    vpc["schema"]["properties"]["InstanceTenancy"]["enum"] = ["default", "dedicated"]
+    shadow = _entry("aws:AWS::SQS::Input", {"Name": "name"})  # MediaLive has a class `Input`
+    return [queue, vpc, shadow]
+
+
+def test_stubs_are_typed_from_the_schema(tmp_path):
+    """Typed arguments and attributes (scalars, Literal enums, one TypedDict per
+    described object), no ``**props`` (an unknown property is a type error),
+    ``id``, and Pulumi's spelling of a class as an alias."""
+    from buldoz.stubs import pulumi_class_name, write_stubs
+
+    write_bundle(tmp_path / "bundle", ns="aws", version="0", entries=_typed_entries())
+    write_stubs({"aws": str(tmp_path / "bundle")}, tmp_path / "typings")
+    sqs = (tmp_path / "typings" / "buldoz" / "providers" / "aws" / "sqs.pyi").read_text("utf-8")
+    assert "class QueueRedrivePolicyArgs(_TypedDict, total=False):\n    dead_letter_target_arn: _Input[str]\n" in sqs
+    assert "    visibility_timeout: _Output[int]\n" in sqs and "    id: _Output[str]\n" in sqs
+    assert "visibility_timeout: _Input[int] | None = None" in sqs
+    assert "tags: _Input[_Mapping[str, _Input[str]]] | _Input[_Sequence[_Input[QueueTagArgs]]] | None = None" in sqs
+    assert "args: QueueArgs | _Mapping[str, _Any] | None = None" in sqs
+    assert "**props" not in sqs
+    assert "queue_url: _Input" not in sqs and "    queue_url: _Output[str]\n" in sqs  # read-only: attribute only
+    ec2 = (tmp_path / "typings" / "buldoz" / "providers" / "aws" / "ec2.pyi").read_text("utf-8")
+    assert "instance_tenancy: _Input[_Literal['default', 'dedicated']] | None = None" in ec2
+    assert "\nVpc = VPC\n" in ec2
+    assert [pulumi_class_name(n) for n in ("VPC", "DBInstance", "VPCGatewayAttachment", "Bucket", "EIP")] == [
+        "Vpc", "DbInstance", "VpcGatewayAttachment", "Bucket", "Eip"]
+    # Every name a stub uses exists: run each file as Python against the real package.
+    for file in (tmp_path / "typings").rglob("*.pyi"):
+        text = file.read_text("utf-8").replace("from . import", "# from . import")
+        exec(compile(text, str(file), "exec"), {})

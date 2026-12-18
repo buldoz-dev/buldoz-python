@@ -10,12 +10,13 @@ construction too, so errors point at the user's line.
 from __future__ import annotations
 
 import copy
-import difflib
 import functools
+import json
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from ._hints import did_you_mean
 from ._program import BuldozError, arm, program
 from .options import Alias, CustomTimeouts, ResourceOptions
 from .origin import node_origin
@@ -152,7 +153,8 @@ class _TypeInfo:
         tag_property = ownership.get("tag_property")
         self.tag_property: str | None = tag_property[0] if tag_property else None
         self.tag_format: str | None = ownership.get("tag_format")
-        self.primary = [p[0] for p in entry.get("identity", {}).get("primary", []) if p]
+        self.primary_paths: list[list[str]] = [list(p) for p in entry.get("identity", {}).get("primary", []) if p]
+        self.primary = [p[0] for p in self.primary_paths]
         top = self.schema.get("properties", {})
         # snake -> registry name, top level
         self.top: dict[str, str] = {}
@@ -161,10 +163,28 @@ class _TypeInfo:
             if snake:
                 self.top[snake] = prop
         self.aliases: dict[str, str] = {}
+        self.naming: str | None = None  # snake name of the naming property (autoname), for hints
         for pointer, meta in self.meta.items():
             if pointer.count("/") == 1:
                 for alias in meta.get("classic_aliases", []):
                     self.aliases[alias] = pointer[1:]
+                if "autoname" in meta:
+                    self.naming = self.names.get(pointer)
+
+    def hint(self, word: str, candidates: list[str] | None = None) -> str:
+        """``"; did you mean 'queue_name'?"`` for a top-level name, or ``""``."""
+        return did_you_mean(word, self.top if candidates is None else candidates, naming=self.naming)
+
+    def display(self, path: list[Any]) -> str:
+        """A registry path in the program's spelling: ``redrive_policy.max_receive_count``, ``tags[0].key``."""
+        out = ""
+        for i, part in enumerate(path):
+            if isinstance(part, int):
+                out += f"[{part}]"
+                continue
+            snake = self.names.get(self.pointer([*path[:i], part]), part)
+            out += f".{snake}" if out else snake
+        return out
 
     # pointer helpers ---------------------------------------------------------
 
@@ -203,7 +223,10 @@ class _TypeInfo:
                 if part in schema.get("properties", {}):
                     name = part
                 else:
-                    raise BuldozError(f"{self.type_name}: no property {dotted!r} (at {part!r})", origin)
+                    candidates = [n for p, n in self.names.items()
+                                  if p.startswith(self.pointer(path) + "/") and "/" not in p[len(self.pointer(path)) + 1:]]
+                    raise BuldozError(f"{self.type_name}: no property {dotted!r} (at {part!r})"
+                                      + did_you_mean(part, candidates), origin)
             path.append(name)
         return path
 
@@ -253,17 +276,110 @@ class _TypeInfo:
         return schema
 
 
+def _check_property_names(info: _TypeInfo, given: Mapping[str, Any], origin: Any) -> None:
+    """Every unknown property in one error, each with its hint (a program
+    ported from Pulumi often has several), and the properties one can set."""
+    problems = []
+    unexplained = False
+    declared = info.schema.get("properties", {})
+    for snake in given:
+        if snake in info.top or snake in declared:
+            continue
+        if snake in info.aliases:
+            hint = f"; did you mean {info.names.get('/' + info.aliases[snake])!r}? (Pulumi-classic name)"
+        else:
+            hint = info.hint(snake)
+        unexplained = unexplained or not hint
+        problems.append(f"{snake!r}{hint}")
+    if not problems:
+        return
+    settable = sorted(s for s, name in info.top.items() if (name,) not in info.read_only)
+    if len(problems) == 1:
+        message = f"{info.type_name} has no property {problems[0]}\n  properties: {', '.join(settable)}"
+    else:
+        message = "\n".join([f"{info.type_name} has no properties:", *(f"  - {p}" for p in problems),
+                              f"  properties: {', '.join(settable)}"])
+    # The type's description says what a provider does not serve (a property
+    # CloudFormation has, left out of this registry): worth reading when no
+    # spelling explains the name.
+    description = info.entry.get("description")
+    if unexplained and isinstance(description, str) and description and description != info.type_name:
+        message += f"\n  type notes: {description}"
+    raise BuldozError(message, origin)
+
+
+def _check_derived_identity(info: _TypeInfo, properties: Mapping[str, Any], origin: Any) -> None:
+    """A type whose identifier is derived from its properties (``assigned:
+    derived``) cannot be created without them: say so at synth, not as a
+    provider error halfway through the apply. A naming property with
+    ``autoname`` metadata is filled before this check."""
+    if info.entry.get("identity", {}).get("assigned") != "derived":
+        return
+    derived = info.entry.get("derive") or {}
+    for path in info.primary_paths:
+        name = path[0]
+        if len(path) != 1 or name in properties or name in derived or (name,) in info.read_only:
+            continue
+        raise BuldozError(
+            f"{info.type_name}: set {info.names.get('/' + name, name)!r}: the identifier is derived from it and the "
+            "registry declares no autoname for it (e.g. a name built from buldoz.get_stack())", origin)
+
+
+def _json_text_as_structure(info: _TypeInfo, name: str, value: Any) -> Any:
+    """A JSON text given for a property the schema types as an object (or
+    array) is decoded: Pulumi-classic programs write
+    ``assume_role_policy=json.dumps({...})`` where CloudFormation takes the
+    document itself. Applies to a literal string (tokens inside JSON strings
+    survive, ``f'{{"Resource": "{queue.arn}"}}'``) and to a text built by
+    ``.apply()``/``Output.format``/``Output.concat`` whose unknown parts sit
+    inside JSON strings. Anything else is left as is (and the type check
+    says what to pass)."""
+    expected = info.resolve(info.schema.get("properties", {}).get(name, {})).get("type")
+    if expected not in ("object", "array"):
+        return value  # a string is acceptable, or the schema says nothing
+    text, sensitive = value, False
+    if isinstance(value, Output):
+        sensitive = value._sensitive
+        if value._known:
+            text = value._value
+        elif isinstance(value._value, dict) and value._value.get("$t") == "interp":
+            text = "".join(_json_part(part) for part in value._value["parts"])
+        else:
+            return value
+    if not isinstance(text, str) or text.lstrip()[:1] != ("{" if expected == "object" else "["):
+        return value
+    try:
+        decoded = json.loads(text)
+    except ValueError:
+        return value
+    if not isinstance(decoded, dict if expected == "object" else list):
+        return value
+    return Output.secret(decoded) if sensitive else decoded
+
+
+def _json_part(part: Any) -> str:
+    """A part of a JSON text built at synth, as text json.loads can read back:
+    text as is, a value as a token. The parts ``Output.json_dumps`` (and a
+    traced ``json.dumps``) add to JSON-encode a value at apply are undone, as
+    decoding the text undoes that encoding: the token of the value itself,
+    quoted when it stood for a whole JSON value."""
+    from .output import _CEL_JSON_ESCAPE, _CEL_JSON_VALUE, _strip_private
+
+    if isinstance(part, str):
+        return part
+    part = _strip_private(part)
+    if isinstance(part, dict) and part.get("$t") == "cel" and part.get("src") in (_CEL_JSON_ESCAPE, _CEL_JSON_VALUE):
+        token = Output(part["env"]["v"], known=False)._token()
+        return token if part["src"] == _CEL_JSON_ESCAPE else f'"{token}"'
+    return Output(part, known=False)._token()
+
+
 def _free_form(schema: Any) -> bool:
     """Same rule as the engine's sensitive/lifecycle path check (resolve.py)."""
     if not isinstance(schema, Mapping):
         return True
     kind = schema.get("type")
     return kind in (None, "object", "array") or (isinstance(kind, list) and ("object" in kind or "array" in kind))
-
-
-def _suggest(word: str, candidates: list[str]) -> str:
-    match = difflib.get_close_matches(word, candidates, n=1, cutoff=0.6)
-    return f"; did you mean {match[0]!r}?" if match else ""
 
 
 @functools.lru_cache(maxsize=4096)
@@ -294,7 +410,7 @@ def _check_literal(info: _TypeInfo, schema: dict[str, Any], value: Any, path: li
 
     if isinstance(value, dict) and "$t" in value:
         return
-    where = "/".join(str(p) for p in path)
+    where = info.display(path)
     expected = schema.get("type")
     kinds = {
         "string": lambda v: isinstance(v, str),
@@ -305,7 +421,13 @@ def _check_literal(info: _TypeInfo, schema: dict[str, Any], value: Any, path: li
         "object": lambda v: isinstance(v, dict),
     }
     if isinstance(expected, str) and expected in kinds and not kinds[expected](value):
-        raise BuldozError(f"{info.type_name}: {where} must be {expected}, got {type(value).__name__}", origin)
+        hint = ""
+        if expected in ("object", "array") and isinstance(value, str):
+            hint = (f": pass the {'dict' if expected == 'object' else 'list'} itself (CloudFormation JSON properties "
+                    "take the structure; a JSON text is only decoded when it is a literal or built with .apply())")
+        elif expected == "array" and not isinstance(value, (list, str, Mapping)):
+            hint = f": wrap it in a list ([{where.rsplit('.', 1)[-1]}])"
+        raise BuldozError(f"{info.type_name}: {where} must be {expected}, got {type(value).__name__}{hint}", origin)
     if "enum" in schema and value not in schema["enum"]:
         raise BuldozError(f"{info.type_name}: {where} must be one of {schema['enum']}, got {value!r}", origin)
     if isinstance(value, str) and not (START in value or END in value):
@@ -335,10 +457,12 @@ def _convert(info: _TypeInfo, value: Any, path: list[Any], origin: Any) -> Any:
                 name = key
             if name is None:
                 if closed:
-                    candidates = [n for p, n in info.names.items() if p.startswith(info.pointer(path) + "/")]
+                    prefix = info.pointer(path) + "/"
+                    candidates = [n for p, n in info.names.items()
+                                  if p.startswith(prefix) and "/" not in p[len(prefix):]]
                     raise BuldozError(
-                        f"{info.type_name}: unknown key {key!r} at /{'/'.join(map(str, path))}"
-                        + _suggest(key, candidates),
+                        f"{info.type_name}: unknown key {key!r} in {info.display(path)}"
+                        + did_you_mean(key, candidates),
                         origin,
                     )
                 name = key
@@ -346,7 +470,8 @@ def _convert(info: _TypeInfo, value: Any, path: list[Any], origin: Any) -> Any:
         for required in schema.get("required", []) if path else []:
             if required not in out:
                 raise BuldozError(
-                    f"{info.type_name}: missing {required!r} at /{'/'.join(map(str, path))}", origin
+                    f"{info.type_name}: missing {info.display([*path, required]).rsplit('.', 1)[-1]!r} "
+                    f"in {info.display(path)}", origin
                 )
         return out
     if isinstance(value, list):
@@ -396,9 +521,18 @@ class Resource:
         if len(address) > 256:
             raise BuldozError(f"address {address!r} is longer than 256 characters", origin)
         if address in state.resources:
-            first = state.resources[address]._origin
+            first_resource = state.resources[address]
+            first = first_resource._origin
+            hint = ""
+            if first_resource._info.type_name != info.type_name:
+                # Pulumi's URN holds the type, so a role and a function can both be "worker" there.
+                from ._hints import camel_to_snake
+
+                suggestion = f"{resource_name}-{camel_to_snake(info.type_name.rsplit(':', 1)[-1]).replace('_', '-')}"
+                hint = f"; an address does not include the type (unlike a Pulumi URN): name this one e.g. {suggestion!r}"
             raise BuldozError(
-                f"address {address!r} is declared twice (first at {first.get('file')}:{first.get('line')})", origin
+                f"address {address!r} is declared twice (first at {first.get('file')}:{first.get('line')}, "
+                f"{first_resource._info.type_name}){hint}", origin
             )
         self._name, self._key, self._address, self._origin = resource_name, key, address, origin
 
@@ -419,22 +553,17 @@ class Resource:
         properties: dict[str, Any] = {}
         sensitive_paths: list[list[Any]] = []
         tags = None
+        _check_property_names(info, given, origin)
         for snake, value in given.items():
             name = info.top.get(snake)
-            if name is None and snake in info.schema.get("properties", {}):
-                name = snake
             if name is None:
-                hint = ""
-                if snake in info.aliases:
-                    hint = f"; did you mean {info.names.get('/' + info.aliases[snake])!r}? (Pulumi-classic name)"
-                else:
-                    hint = _suggest(snake, sorted(info.top))
-                raise BuldozError(f"{info.type_name} has no property {snake!r}{hint}", origin)
+                name = snake  # a registry name (checked above)
             if (name,) in info.read_only:
                 raise BuldozError(f"{info.type_name}.{snake} is read-only (assigned by the provider)", origin)
             if name == info.tag_property:
                 tags = value
                 continue
+            value = _json_text_as_structure(info, name, value)
             marks: Marks = []
             properties[name] = _convert(info, to_ir(value, (name,), marks), [name], origin)
             sensitive_paths += [info.mark_path(path) for path, _ in marks]
@@ -458,6 +587,7 @@ class Resource:
             if "autoname" in meta and pointer.count("/") == 1 and pointer[1:] not in properties:
                 properties[pointer[1:]] = autoname_value(resource_name, meta["autoname"], origin)
 
+        _check_derived_identity(info, properties, origin)
         for required in info.schema.get("required", []):
             if required not in properties and f"/{required}" not in _autonamed(info):
                 raise BuldozError(
@@ -508,18 +638,39 @@ class Resource:
 
         return {"$t": "ref", "address": self._address, "path": list(path), "_names": names}
 
-    def __getattr__(self, snake: str) -> Output:
-        if snake.startswith("_"):
-            raise AttributeError(snake)
-        info = self._info
-        name = info.top.get(snake)
-        if name is None and snake in info.schema.get("properties", {}):
-            name = snake
-        if name is None:
-            if snake == "id":
-                return Output(self._ref([]), known=False)
-            raise AttributeError(f"{info.type_name} has no attribute {snake!r}{_suggest(snake, sorted(info.top))}")
-        return Output(self._ref([name]), known=False)
+    if TYPE_CHECKING:
+        # Typed per class by `bdz sdk stubs`; Pulumi's `id` is the primary identifier.
+        id: Output[Any]
+    else:  # hidden from type checkers, so the generated stubs can flag unknown attributes
+        def __getattr__(self, snake: str) -> Output:
+            if snake.startswith("_"):
+                raise AttributeError(snake)
+            info = self._info
+            name = info.top.get(snake)
+            if name is None and snake in info.schema.get("properties", {}):
+                name = snake
+            if name is None:
+                if snake == "id":
+                    return self._identifier()
+                raise AttributeError(f"{info.type_name} has no attribute {snake!r}{info.hint(snake)}\n"
+                                     f"  attributes: id, {', '.join(sorted(info.top))}")
+            return Output(self._ref([name]), known=False)
+
+    def _identifier(self) -> Output:
+        """``resource.id``, as in Pulumi: the type's primary identifier (the
+        bucket name, the queue URL, the VPC id), known as soon as it is (an
+        autoname is known at plan). A composite identifier is its parts
+        joined with ``|``, Cloud Control's format; a type without one, the
+        whole identifier (``ref`` with an empty path, 01)."""
+        paths = self._info.primary_paths
+        if not paths:
+            return Output(self._ref([]), known=False)
+        parts: list[Any] = []
+        for path in paths:
+            if parts:
+                parts.append("|")
+            parts.append(Output(self._ref(path), known=False))
+        return parts[0] if len(parts) == 1 else Output.concat(*parts)
 
     @property
     def address(self) -> str:

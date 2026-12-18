@@ -30,12 +30,12 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from ._program import BuldozError, UnknownAtSynth, program
 
-__all__ = ["Output", "cel", "nonsensitive", "secret_ref", "to_ir", "TOKEN_RE"]
+__all__ = ["Input", "Inputs", "Output", "cel", "nonsensitive", "secret_ref", "to_ir", "TOKEN_RE"]
 
 START, END = "", ""
 TOKEN_RE = re.compile("bdz:(\\d+):([0-9a-f]{8})")
@@ -59,8 +59,9 @@ def _check(index: int) -> str:
     return hmac.new(program().run_key, str(index).encode(), hashlib.sha256).hexdigest()[:8]
 
 
-class Output:
-    """A value from the infrastructure graph (12 § B3)."""
+class Output[T]:
+    """A value from the infrastructure graph (12 § B3). ``Output[str]`` in
+    annotations, as in Pulumi."""
 
     __slots__ = ("_value", "_known", "_sensitive", "_inputs", "_secret_text")
 
@@ -77,13 +78,13 @@ class Output:
     # ------------------------------------------------------------------ constructors
 
     @staticmethod
-    def from_input(value: Any) -> Output:
+    def from_input(value: Any) -> Output[Any]:
         if isinstance(value, Output):
             return value
         return Output(value, known=True)
 
     @staticmethod
-    def secret(value: Any) -> Output:
+    def secret(value: Any) -> Output[Any]:
         """Mark a value sensitive (15 § Sensitivity); the IR carries the mark on
         the resource's ``sensitive_paths`` where it is used."""
         out = Output.from_input(value)
@@ -91,22 +92,22 @@ class Output:
                       secret_text=out._secret_text)
 
     @staticmethod
-    def unsecret(value: Any) -> Output:
+    def unsecret(value: Any) -> Output[Any]:
         """Explicit removal of the mark: ``{"$t": "nonsensitive"}`` in the IR,
         listed in the plan with its origin (15)."""
         out = Output.from_input(value)
         return Output({"$t": "nonsensitive", "v": to_ir(out)}, known=False, sensitive=False)
 
     @staticmethod
-    def concat(*parts: Any) -> Output:
+    def concat(*parts: Any) -> Output[str]:
         return _interp(list(parts))
 
     @staticmethod
-    def format(template: str, *args: Any, **kwargs: Any) -> Output:
+    def format(template: str, *args: Any, **kwargs: Any) -> Output[str]:
         return Output._from_text(template.format(*args, **kwargs))
 
     @staticmethod
-    def json_dumps(obj: Any, **kwargs: Any) -> Output:
+    def json_dumps(obj: Any, **kwargs: Any) -> Output[str]:
         """``json.dumps`` where Outputs are JSON-encoded when their value is known.
 
         A known Output is encoded now. An unknown one becomes a ``cel`` part
@@ -132,7 +133,7 @@ class Output:
         return Output._from_text(_encode_json_tokens(text, whole, options))
 
     @staticmethod
-    def all(*outputs: Any, **named: Any) -> Output:
+    def all(*outputs: Any, **named: Any) -> Output[Any]:
         """Combine values: ``Output.all(a, b).apply(lambda args: …)`` (a list) or
         ``Output.all(a=x, b=y).apply(lambda d: …)`` (a dict), as in Pulumi."""
         if outputs and named:
@@ -159,7 +160,7 @@ class Output:
 
     # ------------------------------------------------------------------ deferred functions
 
-    def apply(self, fn: Any) -> Output:
+    def apply[U](self, fn: Callable[[T], U]) -> Output[U]:
         """Run ``fn`` on the value (12 § A4): for real when it is known at plan
         (a literal, or answered by the engine's ``known``), traced with tokens
         otherwise. See ``buldoz.apply``."""
@@ -169,7 +170,7 @@ class Output:
 
     # ------------------------------------------------------------------ lifting
 
-    def __getitem__(self, key: Any) -> Output:
+    def __getitem__(self, key: Any) -> Output[Any]:
         if self._known:
             return Output(self._value[key], known=True, sensitive=self._sensitive)
         value = self._value
@@ -177,7 +178,7 @@ class Output:
             return Output({**value, "path": [*value["path"], key]}, known=False, sensitive=self._sensitive)
         raise BuldozError("only resource attributes can be indexed at synth; use cel() for computed values")
 
-    def __getattr__(self, name: str) -> Output:
+    def __getattr__(self, name: str) -> Output[Any]:
         if name.startswith("_"):
             raise AttributeError(name)
         resolver = _attribute_resolver(self._value)
@@ -277,6 +278,12 @@ class Output:
     def _literal(self) -> bool:
         """Does this Output's IR hold the plaintext of a sensitive value?"""
         return self._sensitive and (self._known or self._secret_text)
+
+
+# Pulumi's input types: a property accepts a plain value or an Output of it
+# (``Input[str]``), and ``Inputs`` is a property map.
+type Input[V] = V | Output[V]
+type Inputs = Mapping[str, Input[Any]]
 
 
 def _attribute_resolver(value: Any):

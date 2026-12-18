@@ -221,6 +221,13 @@ def _trace(fn: Any, inputs: Any, combined: bool, sensitive: bool, origin: Any) -
             f"it inspects the value instead of only building text or structure — {HINT}",
             origin,
         ) from None
+    if isinstance(result, str) and "\\ue000bdz:" in result:
+        # json.dumps(...) with its default ensure_ascii escaped the tokens (the
+        # Pulumi idiom ``arn.apply(lambda a: json.dumps({...}))``): each becomes
+        # a part that JSON-escapes the value at apply, as Output.json_dumps does.
+        from .output import _encode_json_tokens
+
+        result = _encode_json_tokens(result, set(), {})
     marks: Marks = []
     try:
         ir = to_ir(result, ("apply",), marks)  # splits tokens; a damaged token raises here

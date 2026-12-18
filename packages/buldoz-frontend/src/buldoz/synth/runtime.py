@@ -293,11 +293,55 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _report(exc: BaseException) -> int:
-    import traceback
-
-    text = "".join(traceback.format_exception(exc))
+    text, origin = failure_text(exc)
     try:
-        log("error", text, _user_origin(exc.__traceback__))
+        log("error", text, origin)
     except RpcError:
         print(text, file=sys.stderr)
     return 1
+
+
+FULL_TRACEBACK_ENV = "BULDOZ_SYNTH_TRACEBACK"
+
+
+def failure_text(exc: BaseException) -> tuple[str, dict[str, Any] | None]:
+    """What the user reads when the program fails (12 § A7), and its origin.
+
+    - A ``BuldozError`` (a user error the front-end diagnosed) is one line
+      ``file:line: message``, the source line, and the user frames that led
+      there when the call went through helper functions.
+    - Any other exception keeps only the traceback frames of the program
+      (files under its root): ``runpy`` and the front-end's own frames say
+      nothing to the user. Without any program frame (an internal error), or
+      with ``BULDOZ_SYNTH_TRACEBACK=1``, the whole traceback."""
+    import linecache
+    import traceback
+
+    from .._program import BuldozError
+
+    origin = _user_origin(exc.__traceback__)
+    if os.environ.get(FULL_TRACEBACK_ENV) == "1":
+        return "".join(traceback.format_exception(exc)), origin
+    if isinstance(exc, BuldozError) and exc.origin and exc.origin.get("file") not in (None, "<unknown>"):
+        where = exc.origin
+        first, *rest = exc.message.splitlines() or [""]
+        lines = [f"{where['file']}:{where['line']}: {first}"]
+        source = linecache.getline(os.path.join(_state["root"] or "", where["file"]), int(where["line"])).strip()
+        if source:
+            lines.append(f"    {source}")
+        lines += rest
+        callers = [f for f in where.get("stack") or [] if f != {"file": where["file"], "line": where["line"]}]
+        if callers:
+            lines.append("  called from " + ", ".join(f"{f['file']}:{f['line']}" for f in reversed(callers)))
+        return "\n".join(lines), {"file": where["file"], "line": where["line"]}
+    root = _state["root"]
+    frames = [f for f in traceback.extract_tb(exc.__traceback__)
+              if root and not f.filename.startswith("<") and os.path.abspath(f.filename).startswith(root + os.sep)
+              and not _runtime_file(f.filename)]
+    if not frames:
+        return "".join(traceback.format_exception(exc)), origin
+    for frame in frames:
+        frame.filename = _relative(frame.filename)
+    body = "".join(traceback.format_list(frames))
+    tail = "".join(traceback.format_exception_only(exc)).rstrip("\n")
+    return f"Traceback (program frames only; {FULL_TRACEBACK_ENV}=1 for all):\n{body}{tail}", origin

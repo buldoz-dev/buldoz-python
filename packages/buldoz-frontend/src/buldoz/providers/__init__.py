@@ -48,16 +48,49 @@ def _build(ns: str) -> types.ModuleType:
     def service_module(name: str) -> types.ModuleType:
         members = services.get(name)
         if members is None:
-            raise AttributeError(f"module {module.__name__!r} has no attribute {name!r}")
+            if name.startswith("__"):
+                raise AttributeError(name)
+            from .._hints import did_you_mean
+
+            raise AttributeError(f"module {module.__name__!r} has no attribute {name!r}"
+                                 + did_you_mean(name, [*services, *(n for n in vars(module) if not n.startswith("_"))]))
         sub = types.ModuleType(f"{module.__name__}.{name}")
         for cls, type_name in members:
             setattr(sub, cls, _LazyType(type_name, loaded))
+        sub.__getattr__ = lambda attr: _other_spelling(sub, attr, services)  # PEP 562
         setattr(module, name, sub)
         return sub
 
     module.__getattr__ = service_module  # PEP 562
     module.__dir__ = lambda: sorted({*vars(module), *services})
     return module
+
+
+def _other_spelling(sub: types.ModuleType, attr: str, services: dict[str, list[tuple[str, str]]]) -> Any:
+    """A class asked for under another spelling. Pulumi's (aws-native and
+    classic) ``Vpc``, ``DbInstance``, ``VpcGatewayAttachment`` are the
+    registry's ``VPC``, ``DBInstance``, ``VPCGatewayAttachment``: a name equal
+    up to case is that class. Otherwise the error names the closest class of
+    this service, or the services holding a class of that name
+    (``aws.cloudwatch.LogGroup`` → ``aws.logs.LogGroup``)."""
+    if attr.startswith("__"):
+        raise AttributeError(attr)
+    from .._hints import did_you_mean
+
+    classes = {n: v for n, v in vars(sub).items() if isinstance(v, _LazyType)}
+    folded = list({id(v): v for n, v in classes.items() if n.lower() == attr.lower()}.values())
+    if len(folded) == 1:
+        setattr(sub, attr, folded[0])
+        return folded[0]
+    namespace, _, service = sub.__name__.rpartition(".")
+    ns = namespace.rsplit(".", 1)[-1]
+    elsewhere = sorted(f"{ns}.{other}.{cls}" for other, members in services.items() if other != service
+                       for cls, _ in members if cls.lower() == attr.lower())
+    if elsewhere:
+        hint = f"; did you mean {' or '.join(elsewhere[:3])}?"
+    else:
+        hint = did_you_mean(attr, classes)
+    raise AttributeError(f"module {sub.__name__!r} has no class {attr!r}{hint}")
 
 
 class _LazyType:

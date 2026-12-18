@@ -1,0 +1,4 @@
+{
+  "exclude": ["typings", ".buldoz"],
+  "reportMissingModuleSource": false
+}

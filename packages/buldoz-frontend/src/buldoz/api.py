@@ -20,7 +20,14 @@ def export(name: str, value: Any) -> None:
     """Declare an export (16): stored as a pointer, never a value."""
     origin = node_origin()
     if not isinstance(name, str) or not _EXPORT_NAME.match(name):
-        raise BuldozError(f"export name {name!r} must match [a-z][a-z0-9_]{{0,63}} (01)", origin)
+        hint = ""
+        if isinstance(name, str):
+            from ._hints import camel_to_snake
+
+            snake = camel_to_snake(name).strip("_")
+            if _EXPORT_NAME.match(snake):
+                hint = f"; did you mean {snake!r}?"
+        raise BuldozError(f"export name {name!r} must match [a-z][a-z0-9_]{{0,63}} (01){hint}", origin)
     state = program()
     if name in state.exports:
         first = state.export_origins[name]
