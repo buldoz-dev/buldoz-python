@@ -45,7 +45,7 @@ from .errors import CloudError
 from .gen.buldoz.v1 import extension_pb2 as pb
 from .gen.buldoz.v1 import extension_pb2_grpc as pb_grpc
 from .registry import Registry, TypeSpec, strip_paths
-from .tags import tag_map, tags_in_format, tags_list
+from .tags import dropped_tags, tag_map, tags_in_format, tags_list
 
 __all__ = ["CODECS", "PHASE_NAMES", "CloudClient", "CloudError", "CloudSession", "Extension", "error_pb",
            "from_jv", "instance_of", "jv", "path_of", "tags_dict", "tags_value", "ts"]
@@ -515,10 +515,20 @@ class Extension(pb_grpc.ExtensionServicer):
         if spec.steps:  # composite: exactly one step per call
             covers = {str(p[0]) for s in spec.steps if s["name"] == step for p in s.get("covers", [])}
             props = {k: desired.get(k) for k in covers if k in desired or k in applied}
-            if spec.tag_property in covers:
+            tags_step = bool(spec.tag_property) and spec.tag_property in covers
+            if tags_step:
                 props[spec.tag_property] = tags_value(wanted_tags, spec)
-            return self._result(spec, cloud.cloud("update", instance=instance, type=spec.name, identifier=identifier,
-                                                  properties=props, step=step, etag=etag))
+            result = cloud.cloud("update", instance=instance, type=spec.name, identifier=identifier,
+                                 properties=props, step=step, etag=etag)
+            # The step sends the tags wanted; a provider that keeps the tags it
+            # does not know (foreign tags survive) keeps the dropped ones too:
+            # the keys a previous apply wrote and the program dropped go here.
+            dropped = dropped_tags(applied.get(spec.tag_property), wanted_tags) if tags_step else []
+            if not dropped:
+                return self._result(spec, result)
+            if "pending" in result:  # the Poll that sees the step finish removes them
+                return self._result(spec, result, then={"untag": {"identifier": identifier, "keys": dropped}})
+            return self._result(spec, self._untag_dropped(cloud, spec, instance, identifier, result, dropped))
         props = self._writable(spec, desired)
         for key in self._writable(spec, applied):
             props.setdefault(key, None)  # removed from config → back to default (03 § three-way diff)
@@ -550,12 +560,23 @@ class Extension(pb_grpc.ExtensionServicer):
     def _merged_tags(self, cloud: CloudSession, spec, instance, identifier, applied, wanted) -> dict[str, str]:
         """Foreign tags survive: only keys we applied before and no longer want go away (03)."""
         current = tags_dict(cloud.cloud("read", instance=instance, type=spec.name, identifier=identifier), spec)
-        dropped = set(tag_map(applied.get(spec.tag_property))) - set(wanted)
+        dropped = set(dropped_tags(applied.get(spec.tag_property), wanted))
         return {**{k: v for k, v in current.items() if k not in dropped}, **wanted}
+
+    def _untag_dropped(self, cloud: CloudSession, spec, instance, identifier, result: dict[str, Any],
+                       dropped: list[str]) -> dict[str, Any]:
+        """After a composite ``tags`` step: remove the ``dropped`` keys the
+        object still carries (all of them when the step's answer shows no
+        tags), and answer the object as it is then."""
+        tags = (result.get("done") or {}).get("properties", {}).get(spec.tag_property)
+        keys = dropped if tags is None else [k for k in dropped if k in tag_map(tags)]
+        if not keys:
+            return result
+        return cloud.cloud("untag", instance=instance, type=spec.name, identifier=identifier, keys=keys)
 
     def _sync_tags(self, cloud: CloudSession, spec, instance, identifier, applied, wanted) -> dict[str, Any] | None:
         current = tags_dict(cloud.cloud("read", instance=instance, type=spec.name, identifier=identifier), spec)
-        dropped = sorted((set(tag_map(applied.get(spec.tag_property))) - set(wanted)) & set(current))
+        dropped = sorted(set(dropped_tags(applied.get(spec.tag_property), wanted)) & set(current))
         changed = {k: v for k, v in wanted.items() if current.get(k) != v}
         result = None
         if dropped:
@@ -578,6 +599,10 @@ class Extension(pb_grpc.ExtensionServicer):
             instance = self._instance(request.backend)
             if "tag_created" in then:
                 return self._tag_created(cloud, spec, instance, result["done"], then["tag_created"])
+            if "untag" in then:  # a composite tags step (_apply)
+                untag = then["untag"]
+                return self._result(spec, self._untag_dropped(cloud, spec, instance, untag["identifier"], result,
+                                                              untag["keys"]))
             sync = then["sync_tags"]
             applied = {spec.tag_property: tags_list(sync["applied"])}
             result = self._sync_tags(cloud, spec, instance, sync["identifier"], applied, sync["wanted"]) or result
