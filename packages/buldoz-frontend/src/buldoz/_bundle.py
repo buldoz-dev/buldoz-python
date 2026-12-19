@@ -53,6 +53,6 @@ def bundle(ns: str) -> Bundle:
     if not spec or not spec.get("path"):
         raise BuldozError(
             f"no registry bundle for namespace {ns!r} in this synth (hello.registries); "
-            f"is it declared in buldoz.toml [registries]? known: {sorted(registries)}"
+            f"is it declared in buldoz.toml [registries]? known: {sorted(registries)}", code="fe.no_registry"
         )
     return _open(ns, spec.get("root", ""), spec["path"])

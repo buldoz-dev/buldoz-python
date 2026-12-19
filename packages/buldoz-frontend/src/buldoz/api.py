@@ -27,18 +27,18 @@ def export(name: str, value: Any) -> None:
             snake = camel_to_snake(name).strip("_")
             if _EXPORT_NAME.match(snake):
                 hint = f"; did you mean {snake!r}?"
-        raise BuldozError(f"export name {name!r} must match [a-z][a-z0-9_]{{0,63}} (01){hint}", origin)
+        raise BuldozError(f"export name {name!r} must match [a-z][a-z0-9_]{{0,63}} (01){hint}", origin, code="fe.invalid_export")
     state = program()
     if name in state.exports:
         first = state.export_origins[name]
-        raise BuldozError(f"export {name!r} is declared twice (first at {first['file']}:{first['line']})", origin)
+        raise BuldozError(f"export {name!r} is declared twice (first at {first['file']}:{first['line']})", origin, code="fe.invalid_export")
     marks: list = []
     ir = to_ir(value, ("outputs", name), marks)
     if any(literal for _, literal in marks):
         # 15/16: an export is stored as a definition; a sensitive literal (or a
         # value built from one) would be stored (and shown) in clear.
         raise BuldozError(f"export {name!r} holds a sensitive literal: export a secret_ref(...) or the resource "
-                          "attribute instead", origin)
+                          "attribute instead", origin, code="fe.sensitive_literal")
     state.exports[name] = ir
     state.export_origins[name] = origin
     arm()
@@ -92,7 +92,7 @@ def data_source(function: Callable[..., Any]) -> Callable[..., Any]:
     carrying this decorator (``DATA_SOURCE_MARK``)."""
     if function.__qualname__ != function.__name__:
         raise BuldozError(f"@data_source {function.__qualname__}: define data sources at a module's top level",
-                          node_origin())
+                          node_origin(), code="fe.invalid_data_source")
     name = f"{function.__module__}:{function.__name__}"
 
     @functools.wraps(function)
@@ -102,7 +102,7 @@ def data_source(function: Callable[..., Any]) -> Callable[..., Any]:
         origin = node_origin()
         if args:
             raise BuldozError(f"data source {name}: pass arguments by keyword (they are the lock entry's args)",
-                              origin)
+                              origin, code="fe.invalid_data_source")
         answer = runtime.call("data", {"name": name, "args": kwargs, "origin": origin})
         program().consumed[answer["lock_key"]] = answer["value"]
         return answer["value"]
@@ -128,11 +128,11 @@ def moved_out(address: str, to_stack: str) -> None:
     stack's plan waits (``await_move``) and never deletes it."""
     origin = node_origin()
     if not isinstance(address, str) or not address or not isinstance(to_stack, str) or not to_stack:
-        raise BuldozError("moved_out(address, to_stack) takes two non-empty strings", origin)
+        raise BuldozError("moved_out(address, to_stack) takes two non-empty strings", origin, code="fe.invalid_move")
     state = program()
     if address in state.resources:
-        raise BuldozError(f"moved_out({address!r}): the program still declares {address}; remove it", origin)
+        raise BuldozError(f"moved_out({address!r}): the program still declares {address}; remove it", origin, code="fe.invalid_move")
     if state.moved_out.get(address, to_stack) != to_stack:
-        raise BuldozError(f"moved_out({address!r}) names two stacks", origin)
+        raise BuldozError(f"moved_out({address!r}) names two stacks", origin, code="fe.invalid_move")
     state.moved_out[address] = to_stack
     arm()

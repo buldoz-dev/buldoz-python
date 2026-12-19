@@ -166,12 +166,16 @@ def emitted() -> str | None:
     return _state["emitted"]
 
 
-def log(level: str, message: str, origin: dict[str, Any] | None = None) -> None:
+def log(level: str, message: str, origin: dict[str, Any] | None = None, *, code: str | None = None) -> None:
     """A diagnostic or console line for the engine (06 ``log``). ``origin``
-    defaults to the caller's file and line, relative to the program root."""
+    defaults to the caller's file and line, relative to the program root;
+    ``code`` (error records) is the error's 12 § A7 code."""
     if origin is None:
         origin = _caller_origin()
-    call("log", {"level": level, "message": message, "origin": origin})
+    params: dict[str, Any] = {"level": level, "message": message, "origin": origin}
+    if code is not None:
+        params["code"] = code
+    call("log", params)
 
 
 # ----------------------------------------------------------------------------- origins
@@ -293,9 +297,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _report(exc: BaseException) -> int:
+    from .._program import BuldozError
+
     text, origin = failure_text(exc)
+    code = exc.code if isinstance(exc, (BuldozError, RpcError)) else None
     try:
-        log("error", text, origin)
+        log("error", text, origin, code=code)
     except RpcError:
         print(text, file=sys.stderr)
     return 1

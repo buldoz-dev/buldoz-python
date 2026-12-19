@@ -41,7 +41,7 @@ class StackReference:
         origin = node_origin()
         stack = (stack_name or name).rsplit("/", 1)[-1]
         if not _STACK.match(stack):
-            raise BuldozError(f"invalid stack name {stack!r} (01 § Address)", origin)
+            raise BuldozError(f"invalid stack name {stack!r} (01 § Address)", origin, code="fe.invalid_name")
         self.name = stack
         arm()
 
@@ -84,10 +84,10 @@ class StackReference:
         plain, value = self._read({"stack": self.name, "address": address, "path": []})
         if not plain:
             raise BuldozError(
-                f"{self.name}/{address} is sensitive as a whole; read its attributes through exports (16)"
+                f"{self.name}/{address} is sensitive as a whole; read its attributes through exports (16)", code="fe.invalid_value"
             )
         if not isinstance(value, dict):
-            raise BuldozError(f"{self.name}/{address} did not return an attribute map")
+            raise BuldozError(f"{self.name}/{address} did not return an attribute map", code="fe.invalid_value")
         return _RemoteResource(self.name, address, value)
 
 

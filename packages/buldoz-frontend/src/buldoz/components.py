@@ -40,9 +40,9 @@ class ComponentResource:
                  remote: bool = False):
         origin = node_origin()
         if remote:
-            raise BuldozError("remote components are not supported (12 § B9)", origin)
+            raise BuldozError("remote components are not supported (12 § B9)", origin, code="fe.unsupported")
         if not isinstance(t, str) or not t:
-            raise BuldozError("ComponentResource needs a type string, e.g. 'acme:index:Network'", origin)
+            raise BuldozError("ComponentResource needs a type string, e.g. 'acme:index:Network'", origin, code="fe.invalid_option")
         self._declare(t, name, None, opts, origin)
 
     def _declare(self, t: str, name: str, key: str | None, opts: ResourceOptions | None, origin: Any) -> None:
@@ -53,11 +53,11 @@ class ComponentResource:
         segment = address_segment(name, key, origin)
         opts = opts or ResourceOptions()
         if not isinstance(opts, ResourceOptions):
-            raise BuldozError("opts must be a ResourceOptions", origin)
+            raise BuldozError("opts must be a ResourceOptions", origin, code="fe.invalid_option")
         for option in _NODE_ONLY:
             if getattr(opts, option) not in (None, [], False):
                 raise BuldozError(f"ResourceOptions({option}=…) has no effect on a component (it has no node of "
-                                  "its own): set it on the resources inside", origin)
+                                  "its own): set it on the resources inside", origin, code="fe.invalid_option")
         parent = opts.parent if opts.parent is not None else current_group()
         prefix = getattr(parent, "_address_prefix", "") if parent is not None else ""
         self._type, self._name, self._origin = t, name, origin
@@ -71,7 +71,7 @@ class ComponentResource:
                                   else inherited["retain_on_delete"])
         for dep in opts.depends_on:
             if not isinstance(dep, Resource):
-                raise BuldozError("depends_on takes resources", origin)
+                raise BuldozError("depends_on takes resources", origin, code="fe.invalid_option")
         self._depends_on = [*inherited["depends_on"], *opts.depends_on]
         self._alias_prefixes = _alias_prefixes(self, name, key, segment, opts.aliases, parent, origin)
         state = program()
@@ -80,7 +80,7 @@ class ComponentResource:
             raise BuldozError(
                 f"component {self._address_prefix!r} is declared twice "
                 f"(first at {first.get('file')}:{first.get('line')})",
-                origin,
+                origin, code="fe.duplicate_component",
             )
         state.components[self._address_prefix] = self
 
@@ -103,7 +103,7 @@ class _Group(ComponentResource):
 
         origin = node_origin()
         if moved_from is not None and not isinstance(moved_from, Stack):
-            raise BuldozError("group(moved_from=) takes Stack(name, prefix)", origin)
+            raise BuldozError("group(moved_from=) takes Stack(name, prefix)", origin, code="fe.invalid_option")
         self._moved_from = moved_from
         self._declare("buldoz:index:Group", name, key, opts, origin)
 
@@ -132,7 +132,7 @@ def _alias_prefixes(component: ComponentResource, name: str, key: str | None, se
             out.append((None, alias.strip("/")))
             continue
         if not isinstance(alias, Alias):
-            raise BuldozError("aliases take Alias(...) or address strings", origin)
+            raise BuldozError("aliases take Alias(...) or address strings", origin, code="fe.invalid_option")
         alias_prefix = getattr(alias.parent, "_address_prefix", "") if alias.parent is not None else prefix
         old = address_segment(alias.name or name, alias.key if alias.key is not None else key, origin)
         out.append((alias.stack, f"{alias_prefix}/{old}" if alias_prefix else old))
@@ -211,6 +211,6 @@ def _providers_option(opts: ResourceOptions, origin: Any) -> dict[str, Any]:
         items.append(opts.provider)
     for provider in items:
         if not isinstance(provider, Provider):
-            raise BuldozError("providers= takes Provider instances", origin)
+            raise BuldozError("providers= takes Provider instances", origin, code="fe.invalid_option")
         out[provider.ns] = provider
     return out
