@@ -270,7 +270,11 @@ class Driver(Protocol):
     # optional ``registry_entry(type_name) -> Mapping | None``: the type's registry
     # entry (its ``ownership`` and ``identity``), for the kit to tell whether a
     # create answered Transient may be sent again (module docstring § Transient).
-    # Default: never sent again.
+    # Default: never sent again. ``check_permissions`` also reads the operations
+    # to ask about from it (default: a generic set).
+    # optional ``call_count() -> int``: how many cloud calls the provider has made
+    # so far, for ``check_permissions`` to tell that the pure permissions RPCs
+    # make none (default: not checked).
 
     def samples(self) -> dict[str, Sample]:
         """Roles: ``tagged`` (provider-assigned id, tag on create), ``late_tag``
@@ -663,6 +667,113 @@ def check_error_classes(kit: Kit) -> None:
         require(result.error.raw.code, f"{name}: raw provider code missing")
 
 
+def _permission_operations(entry: dict[str, Any] | None) -> list[str]:
+    """The engine operations ``check_permissions`` asks about for a type (18 §
+    Operations and phases), from its registry entry when the driver gives it."""
+    if not entry:
+        return ["create", "read", "delete", "observe:by_ids", "observe:by_owner", "identify:recover", "tag", "untag"]
+    ops = ["create", "read", "delete", "identify:recover", "import"]
+    ops += [f"observe:{s}" for s in (entry.get("observe") or {}).get("selectors") or []]
+    composite = entry.get("composite") or {}
+    ops += [f"update:{s['name']}" for s in composite.get("steps") or [] if s.get("op") != "create"]
+    ops += [f"delete:{s['name']}" for s in composite.get("delete_steps") or [] if s.get("name") != "delete"]
+    ops += sorted(k for k in entry.get("api_calls") or {} if k.startswith("update:") and not composite)
+    if (entry.get("ownership") or {}).get("tag_property") and not composite:
+        ops += ["tag", "untag"]
+    return list(dict.fromkeys(ops))
+
+
+_LABELS = {"list", "read", "write", "tagging", "permission_management"}
+_WRITE_LABELS = {"write", "tagging", "permission_management"}
+
+
+@_cleaning
+def check_permissions(kit: Kit) -> None:
+    """18 § Backend contract extension (proposal, M7.2), for a provider
+    advertising ``Capabilities.permissions``: one answer per query; every
+    requirement well formed and of the query's phase; no write, tagging or
+    permission-management action for a read-only phase (``resolve``,
+    ``observe``); ``Permissions`` and ``RenderPermissionDocuments`` make no
+    cloud call (when the driver counts them); a render covers every
+    requirement (a document or ``not_rendered``); a check answers each
+    requirement once. A provider without the capability passes."""
+    described = kit.stub.Describe(pb.DescribeRequest())
+    if not described.capabilities.HasField("permissions"):
+        return
+    cap = described.capabilities.permissions
+    keys = described.ownership_codec.keys
+    stack = _stack("kit-perm")
+    counted = getattr(kit.driver, "call_count", None)
+    before = counted() if counted else None
+    collected: list[pb.PermissionRequirement] = []
+    seen: set[str] = set()
+    if cap.requirements:
+        entry_of = getattr(kit.driver, "registry_entry", lambda _type: None)
+        queries: list[pb.PermissionQuery] = []
+        for sample in kit.driver.samples().values():
+            if sample.type in seen:
+                continue
+            seen.add(sample.type)
+            for op in _permission_operations(entry_of(sample.type)):
+                read_only = op.startswith("observe:") or op == "identify:recover"
+                queries.append(pb.PermissionQuery(
+                    query_id=len(queries) + 1, phase=pb.PHASE_OBSERVE if read_only else pb.PHASE_APPLY,
+                    type=sample.type, operation=op, desired=_jv(sample.desired("perm")),
+                    ownership_tags={keys.managed_by: kit.driver.store_id, keys.stack: stack}))
+        answer = kit.stub.Permissions(pb.PermissionsRequest(backend=kit.backend, queries=queries))
+        by_id = {q.query_id: q for q in queries}
+        ids = [a.query_id for a in answer.answers]
+        require(sorted(ids) == sorted(by_id), f"permissions: answers for queries {sorted(ids)}, want {sorted(by_id)}")
+        for a in answer.answers:
+            q = by_id[a.query_id]
+            what = f"permissions {q.type} {q.operation}"
+            require(not a.HasField("error"), f"{what}: {a.error}")
+            if a.unsupported:
+                require(not a.requirements, f"{what}: unsupported with requirements")
+                continue
+            if q.operation == "create":
+                require(a.requirements, f"{what}: a create needs at least one permission")
+            for r in a.requirements:
+                require(r.action, f"{what}: empty action")
+                require(r.resource.WhichOneof("selector"), f"{what}: {r.action} has no resource selector")
+                require(r.certainty != pb.PermissionRequirement.CERTAINTY_UNSPECIFIED,
+                        f"{what}: {r.action} certainty unspecified")
+                require(set(r.labels) <= _LABELS, f"{what}: {r.action} labels {list(r.labels)}")
+                require(r.phase == q.phase, f"{what}: {r.action} of phase {pb.Phase.Name(r.phase)}, "
+                                            f"asked {pb.Phase.Name(q.phase)}")
+                bad = set(r.labels) & _WRITE_LABELS
+                require(not (q.phase in (pb.PHASE_OBSERVE, pb.PHASE_RESOLVE) and bad),
+                        f"{what}: {r.action} labelled {sorted(bad)} for a read-only phase (18 § Operations and phases)")
+                for c in r.conditions:
+                    require(c.kind != pb.CONDITION_KIND_UNSPECIFIED, f"{what}: {r.action} condition kind unspecified")
+                    require(c.kind in cap.condition_kinds,
+                            f"{what}: {r.action} condition {pb.ConditionKind.Name(c.kind)} not advertised")
+                collected.append(r)
+    for fmt in cap.render_formats:
+        rendered = kit.stub.RenderPermissionDocuments(pb.RenderPermissionDocumentsRequest(
+            backend=kit.backend, requirements=collected, format=fmt, name_prefix="kit", scope_tags=True))
+        require(not rendered.HasField("error"), f"render {fmt}: {rendered.error}")
+        covered = {i for d in rendered.documents for i in d.requirement_indexes}
+        covered |= {n.requirement_index for n in rendered.not_rendered}
+        require(covered == set(range(len(collected))),
+                f"render {fmt}: requirements {sorted(set(range(len(collected))) - covered)} neither rendered nor "
+                "listed not_rendered")
+        require(all(d.content and d.name for d in rendered.documents), f"render {fmt}: a document without content")
+        require(len({d.name for d in rendered.documents}) == len(rendered.documents),
+                f"render {fmt}: document names repeat")
+    if counted:
+        require(counted() == before, f"permissions/render made {counted() - before} cloud call(s): they are pure")
+    if cap.check and collected:
+        who = kit.stub.WhoAmI(pb.WhoAmIRequest(phase=pb.PHASE_APPLY, backend=kit.backend))
+        checked = kit.stub.CheckPermissions(pb.CheckPermissionsRequest(
+            phase=pb.PHASE_OBSERVE, backend=kit.backend, principal=who.principal, requirements=collected))
+        if not checked.HasField("error"):
+            indexes = sorted(r.requirement_index for r in checked.results)
+            require(indexes == list(range(len(collected))), f"check: results for {indexes}")
+            require(all(r.decision != pb.CheckPermissionsResponse.Result.DECISION_UNSPECIFIED
+                        for r in checked.results), "check: a decision unspecified")
+
+
 CHECKS: list[Callable[[Kit], None]] = [
     check_describe,
     check_whoami,
@@ -675,6 +786,7 @@ CHECKS: list[Callable[[Kit], None]] = [
     check_sensitive_marks,
     check_update_and_delete,
     check_error_classes,
+    check_permissions,
 ]
 
 

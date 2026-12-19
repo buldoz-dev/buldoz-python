@@ -18,11 +18,24 @@ class Phase(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     PHASE_OBSERVE: _ClassVar[Phase]
     PHASE_SECRETS: _ClassVar[Phase]
     PHASE_APPLY: _ClassVar[Phase]
+
+class ConditionKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    CONDITION_KIND_UNSPECIFIED: _ClassVar[ConditionKind]
+    REQUEST_TAG: _ClassVar[ConditionKind]
+    RESOURCE_TAG: _ClassVar[ConditionKind]
+    REQUEST_TAG_KEYS: _ClassVar[ConditionKind]
+    NATIVE: _ClassVar[ConditionKind]
 PHASE_UNSPECIFIED: Phase
 PHASE_RESOLVE: Phase
 PHASE_OBSERVE: Phase
 PHASE_SECRETS: Phase
 PHASE_APPLY: Phase
+CONDITION_KIND_UNSPECIFIED: ConditionKind
+REQUEST_TAG: ConditionKind
+RESOURCE_TAG: ConditionKind
+REQUEST_TAG_KEYS: ConditionKind
+NATIVE: ConditionKind
 
 class JsonValue(_message.Message):
     __slots__ = ("json",)
@@ -157,7 +170,7 @@ class TypeInfo(_message.Message):
     def __init__(self, registry_entry_hash: _Optional[str] = ...) -> None: ...
 
 class Capabilities(_message.Message):
-    __slots__ = ("events", "lro", "unowned_since", "put_secret", "sink_schemes", "kek_schemes", "owned_types")
+    __slots__ = ("events", "lro", "unowned_since", "put_secret", "sink_schemes", "kek_schemes", "owned_types", "permissions")
     EVENTS_FIELD_NUMBER: _ClassVar[int]
     LRO_FIELD_NUMBER: _ClassVar[int]
     UNOWNED_SINCE_FIELD_NUMBER: _ClassVar[int]
@@ -165,6 +178,7 @@ class Capabilities(_message.Message):
     SINK_SCHEMES_FIELD_NUMBER: _ClassVar[int]
     KEK_SCHEMES_FIELD_NUMBER: _ClassVar[int]
     OWNED_TYPES_FIELD_NUMBER: _ClassVar[int]
+    PERMISSIONS_FIELD_NUMBER: _ClassVar[int]
     events: bool
     lro: bool
     unowned_since: bool
@@ -172,7 +186,20 @@ class Capabilities(_message.Message):
     sink_schemes: _containers.RepeatedScalarFieldContainer[str]
     kek_schemes: _containers.RepeatedScalarFieldContainer[str]
     owned_types: bool
-    def __init__(self, events: _Optional[bool] = ..., lro: _Optional[bool] = ..., unowned_since: _Optional[bool] = ..., put_secret: _Optional[bool] = ..., sink_schemes: _Optional[_Iterable[str]] = ..., kek_schemes: _Optional[_Iterable[str]] = ..., owned_types: _Optional[bool] = ...) -> None: ...
+    permissions: PermissionsCapability
+    def __init__(self, events: _Optional[bool] = ..., lro: _Optional[bool] = ..., unowned_since: _Optional[bool] = ..., put_secret: _Optional[bool] = ..., sink_schemes: _Optional[_Iterable[str]] = ..., kek_schemes: _Optional[_Iterable[str]] = ..., owned_types: _Optional[bool] = ..., permissions: _Optional[_Union[PermissionsCapability, _Mapping]] = ...) -> None: ...
+
+class PermissionsCapability(_message.Message):
+    __slots__ = ("requirements", "render_formats", "check", "condition_kinds")
+    REQUIREMENTS_FIELD_NUMBER: _ClassVar[int]
+    RENDER_FORMATS_FIELD_NUMBER: _ClassVar[int]
+    CHECK_FIELD_NUMBER: _ClassVar[int]
+    CONDITION_KINDS_FIELD_NUMBER: _ClassVar[int]
+    requirements: bool
+    render_formats: _containers.RepeatedScalarFieldContainer[str]
+    check: bool
+    condition_kinds: _containers.RepeatedScalarFieldContainer[ConditionKind]
+    def __init__(self, requirements: _Optional[bool] = ..., render_formats: _Optional[_Iterable[str]] = ..., check: _Optional[bool] = ..., condition_kinds: _Optional[_Iterable[_Union[ConditionKind, str]]] = ...) -> None: ...
 
 class OwnershipCodec(_message.Message):
     __slots__ = ("keys", "value_charset", "value_max", "case_sensitive")
@@ -811,3 +838,259 @@ class OwnedTypesResponse(_message.Message):
     complete_for: _containers.RepeatedScalarFieldContainer[str]
     error: Error
     def __init__(self, types: _Optional[_Iterable[str]] = ..., complete_for: _Optional[_Iterable[str]] = ..., error: _Optional[_Union[Error, _Mapping]] = ...) -> None: ...
+
+class PermissionCondition(_message.Message):
+    __slots__ = ("kind", "key", "values", "operator")
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    VALUES_FIELD_NUMBER: _ClassVar[int]
+    OPERATOR_FIELD_NUMBER: _ClassVar[int]
+    kind: ConditionKind
+    key: str
+    values: _containers.RepeatedScalarFieldContainer[str]
+    operator: str
+    def __init__(self, kind: _Optional[_Union[ConditionKind, str]] = ..., key: _Optional[str] = ..., values: _Optional[_Iterable[str]] = ..., operator: _Optional[str] = ...) -> None: ...
+
+class ResourceSelector(_message.Message):
+    __slots__ = ("exact", "pattern", "any")
+    EXACT_FIELD_NUMBER: _ClassVar[int]
+    PATTERN_FIELD_NUMBER: _ClassVar[int]
+    ANY_FIELD_NUMBER: _ClassVar[int]
+    exact: str
+    pattern: str
+    any: bool
+    def __init__(self, exact: _Optional[str] = ..., pattern: _Optional[str] = ..., any: _Optional[bool] = ...) -> None: ...
+
+class PermissionRequirement(_message.Message):
+    __slots__ = ("phase", "action", "resource", "conditions", "certainty", "contingent", "labels", "note")
+    class Certainty(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+        __slots__ = ()
+        CERTAINTY_UNSPECIFIED: _ClassVar[PermissionRequirement.Certainty]
+        ALWAYS: _ClassVar[PermissionRequirement.Certainty]
+        CONDITIONAL: _ClassVar[PermissionRequirement.Certainty]
+        POSSIBLE: _ClassVar[PermissionRequirement.Certainty]
+    CERTAINTY_UNSPECIFIED: PermissionRequirement.Certainty
+    ALWAYS: PermissionRequirement.Certainty
+    CONDITIONAL: PermissionRequirement.Certainty
+    POSSIBLE: PermissionRequirement.Certainty
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    ACTION_FIELD_NUMBER: _ClassVar[int]
+    RESOURCE_FIELD_NUMBER: _ClassVar[int]
+    CONDITIONS_FIELD_NUMBER: _ClassVar[int]
+    CERTAINTY_FIELD_NUMBER: _ClassVar[int]
+    CONTINGENT_FIELD_NUMBER: _ClassVar[int]
+    LABELS_FIELD_NUMBER: _ClassVar[int]
+    NOTE_FIELD_NUMBER: _ClassVar[int]
+    phase: Phase
+    action: str
+    resource: ResourceSelector
+    conditions: _containers.RepeatedCompositeFieldContainer[PermissionCondition]
+    certainty: PermissionRequirement.Certainty
+    contingent: bool
+    labels: _containers.RepeatedScalarFieldContainer[str]
+    note: str
+    def __init__(self, phase: _Optional[_Union[Phase, str]] = ..., action: _Optional[str] = ..., resource: _Optional[_Union[ResourceSelector, _Mapping]] = ..., conditions: _Optional[_Iterable[_Union[PermissionCondition, _Mapping]]] = ..., certainty: _Optional[_Union[PermissionRequirement.Certainty, str]] = ..., contingent: _Optional[bool] = ..., labels: _Optional[_Iterable[str]] = ..., note: _Optional[str] = ...) -> None: ...
+
+class PermissionQuery(_message.Message):
+    __slots__ = ("query_id", "phase", "type", "operation", "action_kind", "desired", "identifier", "ownership_tags", "source_ownership_tags", "uri", "context", "lookup")
+    class OwnershipTagsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    class SourceOwnershipTagsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    class ContextEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    QUERY_ID_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    TYPE_FIELD_NUMBER: _ClassVar[int]
+    OPERATION_FIELD_NUMBER: _ClassVar[int]
+    ACTION_KIND_FIELD_NUMBER: _ClassVar[int]
+    DESIRED_FIELD_NUMBER: _ClassVar[int]
+    IDENTIFIER_FIELD_NUMBER: _ClassVar[int]
+    OWNERSHIP_TAGS_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_OWNERSHIP_TAGS_FIELD_NUMBER: _ClassVar[int]
+    URI_FIELD_NUMBER: _ClassVar[int]
+    CONTEXT_FIELD_NUMBER: _ClassVar[int]
+    LOOKUP_FIELD_NUMBER: _ClassVar[int]
+    query_id: int
+    phase: Phase
+    type: str
+    operation: str
+    action_kind: str
+    desired: JsonValue
+    identifier: JsonValue
+    ownership_tags: _containers.ScalarMap[str, str]
+    source_ownership_tags: _containers.ScalarMap[str, str]
+    uri: str
+    context: _containers.ScalarMap[str, str]
+    lookup: str
+    def __init__(self, query_id: _Optional[int] = ..., phase: _Optional[_Union[Phase, str]] = ..., type: _Optional[str] = ..., operation: _Optional[str] = ..., action_kind: _Optional[str] = ..., desired: _Optional[_Union[JsonValue, _Mapping]] = ..., identifier: _Optional[_Union[JsonValue, _Mapping]] = ..., ownership_tags: _Optional[_Mapping[str, str]] = ..., source_ownership_tags: _Optional[_Mapping[str, str]] = ..., uri: _Optional[str] = ..., context: _Optional[_Mapping[str, str]] = ..., lookup: _Optional[str] = ...) -> None: ...
+
+class PermissionsRequest(_message.Message):
+    __slots__ = ("backend", "queries")
+    BACKEND_FIELD_NUMBER: _ClassVar[int]
+    QUERIES_FIELD_NUMBER: _ClassVar[int]
+    backend: BackendConfig
+    queries: _containers.RepeatedCompositeFieldContainer[PermissionQuery]
+    def __init__(self, backend: _Optional[_Union[BackendConfig, _Mapping]] = ..., queries: _Optional[_Iterable[_Union[PermissionQuery, _Mapping]]] = ...) -> None: ...
+
+class PermissionsResponse(_message.Message):
+    __slots__ = ("answers",)
+    class Answer(_message.Message):
+        __slots__ = ("query_id", "requirements", "unsupported", "error")
+        QUERY_ID_FIELD_NUMBER: _ClassVar[int]
+        REQUIREMENTS_FIELD_NUMBER: _ClassVar[int]
+        UNSUPPORTED_FIELD_NUMBER: _ClassVar[int]
+        ERROR_FIELD_NUMBER: _ClassVar[int]
+        query_id: int
+        requirements: _containers.RepeatedCompositeFieldContainer[PermissionRequirement]
+        unsupported: bool
+        error: Error
+        def __init__(self, query_id: _Optional[int] = ..., requirements: _Optional[_Iterable[_Union[PermissionRequirement, _Mapping]]] = ..., unsupported: _Optional[bool] = ..., error: _Optional[_Union[Error, _Mapping]] = ...) -> None: ...
+    ANSWERS_FIELD_NUMBER: _ClassVar[int]
+    answers: _containers.RepeatedCompositeFieldContainer[PermissionsResponse.Answer]
+    def __init__(self, answers: _Optional[_Iterable[_Union[PermissionsResponse.Answer, _Mapping]]] = ...) -> None: ...
+
+class RenderPermissionDocumentsRequest(_message.Message):
+    __slots__ = ("backend", "requirements", "format", "name_prefix", "scope_tags", "guard_markers", "compact", "max_document_size", "options")
+    class OptionsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    BACKEND_FIELD_NUMBER: _ClassVar[int]
+    REQUIREMENTS_FIELD_NUMBER: _ClassVar[int]
+    FORMAT_FIELD_NUMBER: _ClassVar[int]
+    NAME_PREFIX_FIELD_NUMBER: _ClassVar[int]
+    SCOPE_TAGS_FIELD_NUMBER: _ClassVar[int]
+    GUARD_MARKERS_FIELD_NUMBER: _ClassVar[int]
+    COMPACT_FIELD_NUMBER: _ClassVar[int]
+    MAX_DOCUMENT_SIZE_FIELD_NUMBER: _ClassVar[int]
+    OPTIONS_FIELD_NUMBER: _ClassVar[int]
+    backend: BackendConfig
+    requirements: _containers.RepeatedCompositeFieldContainer[PermissionRequirement]
+    format: str
+    name_prefix: str
+    scope_tags: bool
+    guard_markers: bool
+    compact: bool
+    max_document_size: int
+    options: _containers.ScalarMap[str, str]
+    def __init__(self, backend: _Optional[_Union[BackendConfig, _Mapping]] = ..., requirements: _Optional[_Iterable[_Union[PermissionRequirement, _Mapping]]] = ..., format: _Optional[str] = ..., name_prefix: _Optional[str] = ..., scope_tags: _Optional[bool] = ..., guard_markers: _Optional[bool] = ..., compact: _Optional[bool] = ..., max_document_size: _Optional[int] = ..., options: _Optional[_Mapping[str, str]] = ...) -> None: ...
+
+class PermissionDocument(_message.Message):
+    __slots__ = ("name", "media_type", "content", "requirement_indexes")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    MEDIA_TYPE_FIELD_NUMBER: _ClassVar[int]
+    CONTENT_FIELD_NUMBER: _ClassVar[int]
+    REQUIREMENT_INDEXES_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    media_type: str
+    content: bytes
+    requirement_indexes: _containers.RepeatedScalarFieldContainer[int]
+    def __init__(self, name: _Optional[str] = ..., media_type: _Optional[str] = ..., content: _Optional[bytes] = ..., requirement_indexes: _Optional[_Iterable[int]] = ...) -> None: ...
+
+class RenderPermissionDocumentsResponse(_message.Message):
+    __slots__ = ("documents", "not_rendered", "warnings", "error")
+    class NotRendered(_message.Message):
+        __slots__ = ("requirement_index", "reason")
+        REQUIREMENT_INDEX_FIELD_NUMBER: _ClassVar[int]
+        REASON_FIELD_NUMBER: _ClassVar[int]
+        requirement_index: int
+        reason: str
+        def __init__(self, requirement_index: _Optional[int] = ..., reason: _Optional[str] = ...) -> None: ...
+    class Warning(_message.Message):
+        __slots__ = ("code", "message", "requirement_indexes")
+        CODE_FIELD_NUMBER: _ClassVar[int]
+        MESSAGE_FIELD_NUMBER: _ClassVar[int]
+        REQUIREMENT_INDEXES_FIELD_NUMBER: _ClassVar[int]
+        code: str
+        message: str
+        requirement_indexes: _containers.RepeatedScalarFieldContainer[int]
+        def __init__(self, code: _Optional[str] = ..., message: _Optional[str] = ..., requirement_indexes: _Optional[_Iterable[int]] = ...) -> None: ...
+    DOCUMENTS_FIELD_NUMBER: _ClassVar[int]
+    NOT_RENDERED_FIELD_NUMBER: _ClassVar[int]
+    WARNINGS_FIELD_NUMBER: _ClassVar[int]
+    ERROR_FIELD_NUMBER: _ClassVar[int]
+    documents: _containers.RepeatedCompositeFieldContainer[PermissionDocument]
+    not_rendered: _containers.RepeatedCompositeFieldContainer[RenderPermissionDocumentsResponse.NotRendered]
+    warnings: _containers.RepeatedCompositeFieldContainer[RenderPermissionDocumentsResponse.Warning]
+    error: Error
+    def __init__(self, documents: _Optional[_Iterable[_Union[PermissionDocument, _Mapping]]] = ..., not_rendered: _Optional[_Iterable[_Union[RenderPermissionDocumentsResponse.NotRendered, _Mapping]]] = ..., warnings: _Optional[_Iterable[_Union[RenderPermissionDocumentsResponse.Warning, _Mapping]]] = ..., error: _Optional[_Union[Error, _Mapping]] = ...) -> None: ...
+
+class CheckPermissionsRequest(_message.Message):
+    __slots__ = ("phase", "backend", "principal", "requirements")
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    BACKEND_FIELD_NUMBER: _ClassVar[int]
+    PRINCIPAL_FIELD_NUMBER: _ClassVar[int]
+    REQUIREMENTS_FIELD_NUMBER: _ClassVar[int]
+    phase: Phase
+    backend: BackendConfig
+    principal: str
+    requirements: _containers.RepeatedCompositeFieldContainer[PermissionRequirement]
+    def __init__(self, phase: _Optional[_Union[Phase, str]] = ..., backend: _Optional[_Union[BackendConfig, _Mapping]] = ..., principal: _Optional[str] = ..., requirements: _Optional[_Iterable[_Union[PermissionRequirement, _Mapping]]] = ...) -> None: ...
+
+class CheckPermissionsResponse(_message.Message):
+    __slots__ = ("evaluated_principal", "results", "error")
+    class Result(_message.Message):
+        __slots__ = ("requirement_index", "decision", "denied_by", "reason", "matched", "missing_context")
+        class Decision(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+            __slots__ = ()
+            DECISION_UNSPECIFIED: _ClassVar[CheckPermissionsResponse.Result.Decision]
+            ALLOWED: _ClassVar[CheckPermissionsResponse.Result.Decision]
+            DENIED: _ClassVar[CheckPermissionsResponse.Result.Decision]
+            UNKNOWN: _ClassVar[CheckPermissionsResponse.Result.Decision]
+        DECISION_UNSPECIFIED: CheckPermissionsResponse.Result.Decision
+        ALLOWED: CheckPermissionsResponse.Result.Decision
+        DENIED: CheckPermissionsResponse.Result.Decision
+        UNKNOWN: CheckPermissionsResponse.Result.Decision
+        class DeniedBy(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+            __slots__ = ()
+            DENIED_BY_UNSPECIFIED: _ClassVar[CheckPermissionsResponse.Result.DeniedBy]
+            NOT_GRANTED: _ClassVar[CheckPermissionsResponse.Result.DeniedBy]
+            EXPLICIT_DENY: _ClassVar[CheckPermissionsResponse.Result.DeniedBy]
+            BOUNDARY: _ClassVar[CheckPermissionsResponse.Result.DeniedBy]
+            ORGANIZATION: _ClassVar[CheckPermissionsResponse.Result.DeniedBy]
+            RESOURCE_POLICY: _ClassVar[CheckPermissionsResponse.Result.DeniedBy]
+        DENIED_BY_UNSPECIFIED: CheckPermissionsResponse.Result.DeniedBy
+        NOT_GRANTED: CheckPermissionsResponse.Result.DeniedBy
+        EXPLICIT_DENY: CheckPermissionsResponse.Result.DeniedBy
+        BOUNDARY: CheckPermissionsResponse.Result.DeniedBy
+        ORGANIZATION: CheckPermissionsResponse.Result.DeniedBy
+        RESOURCE_POLICY: CheckPermissionsResponse.Result.DeniedBy
+        REQUIREMENT_INDEX_FIELD_NUMBER: _ClassVar[int]
+        DECISION_FIELD_NUMBER: _ClassVar[int]
+        DENIED_BY_FIELD_NUMBER: _ClassVar[int]
+        REASON_FIELD_NUMBER: _ClassVar[int]
+        MATCHED_FIELD_NUMBER: _ClassVar[int]
+        MISSING_CONTEXT_FIELD_NUMBER: _ClassVar[int]
+        requirement_index: int
+        decision: CheckPermissionsResponse.Result.Decision
+        denied_by: CheckPermissionsResponse.Result.DeniedBy
+        reason: str
+        matched: str
+        missing_context: _containers.RepeatedScalarFieldContainer[str]
+        def __init__(self, requirement_index: _Optional[int] = ..., decision: _Optional[_Union[CheckPermissionsResponse.Result.Decision, str]] = ..., denied_by: _Optional[_Union[CheckPermissionsResponse.Result.DeniedBy, str]] = ..., reason: _Optional[str] = ..., matched: _Optional[str] = ..., missing_context: _Optional[_Iterable[str]] = ...) -> None: ...
+    EVALUATED_PRINCIPAL_FIELD_NUMBER: _ClassVar[int]
+    RESULTS_FIELD_NUMBER: _ClassVar[int]
+    ERROR_FIELD_NUMBER: _ClassVar[int]
+    evaluated_principal: str
+    results: _containers.RepeatedCompositeFieldContainer[CheckPermissionsResponse.Result]
+    error: Error
+    def __init__(self, evaluated_principal: _Optional[str] = ..., results: _Optional[_Iterable[_Union[CheckPermissionsResponse.Result, _Mapping]]] = ..., error: _Optional[_Union[Error, _Mapping]] = ...) -> None: ...

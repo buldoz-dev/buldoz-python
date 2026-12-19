@@ -11,6 +11,9 @@
   services, driven by the registry, over a cloud operation API the provider
   implements; ``errors.CloudError`` is how that API fails; ``tags``: tag
   property values.
+- ``permissions``: the provider half of 18 (proposal): which operation-API
+  calls each engine operation makes, ownership conditions, wire forms, the
+  neutral evaluation of a document.
 - ``contract_kit``: the checks every provider must pass (CF-02).
 - ``install`` / ``tools``: provider installation, OpenTofu for tests.
 """

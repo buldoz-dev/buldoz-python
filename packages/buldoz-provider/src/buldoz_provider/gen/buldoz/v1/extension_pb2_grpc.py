@@ -109,6 +109,21 @@ class ExtensionStub:
                 request_serializer=buldoz_dot_v1_dot_extension__pb2.OwnedTypesRequest.SerializeToString,
                 response_deserializer=buldoz_dot_v1_dot_extension__pb2.OwnedTypesResponse.FromString,
                 _registered_method=True)
+        self.Permissions = channel.unary_unary(
+                '/buldoz.v1.Extension/Permissions',
+                request_serializer=buldoz_dot_v1_dot_extension__pb2.PermissionsRequest.SerializeToString,
+                response_deserializer=buldoz_dot_v1_dot_extension__pb2.PermissionsResponse.FromString,
+                _registered_method=True)
+        self.RenderPermissionDocuments = channel.unary_unary(
+                '/buldoz.v1.Extension/RenderPermissionDocuments',
+                request_serializer=buldoz_dot_v1_dot_extension__pb2.RenderPermissionDocumentsRequest.SerializeToString,
+                response_deserializer=buldoz_dot_v1_dot_extension__pb2.RenderPermissionDocumentsResponse.FromString,
+                _registered_method=True)
+        self.CheckPermissions = channel.unary_unary(
+                '/buldoz.v1.Extension/CheckPermissions',
+                request_serializer=buldoz_dot_v1_dot_extension__pb2.CheckPermissionsRequest.SerializeToString,
+                response_deserializer=buldoz_dot_v1_dot_extension__pb2.CheckPermissionsResponse.FromString,
+                _registered_method=True)
 
 
 class ExtensionServicer:
@@ -239,6 +254,28 @@ class ExtensionServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Permissions(self, request, context):
+        """18 § Backend contract (proposal, M7). Served only when
+        Capabilities.permissions says so. Permissions and
+        RenderPermissionDocuments are pure (no cloud call, no credentials: phase
+        UNSPECIFIED); CheckPermissions calls the cloud under `phase`.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RenderPermissionDocuments(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CheckPermissions(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExtensionServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -316,6 +353,21 @@ def add_ExtensionServicer_to_server(servicer, server):
                     servicer.OwnedTypes,
                     request_deserializer=buldoz_dot_v1_dot_extension__pb2.OwnedTypesRequest.FromString,
                     response_serializer=buldoz_dot_v1_dot_extension__pb2.OwnedTypesResponse.SerializeToString,
+            ),
+            'Permissions': grpc.unary_unary_rpc_method_handler(
+                    servicer.Permissions,
+                    request_deserializer=buldoz_dot_v1_dot_extension__pb2.PermissionsRequest.FromString,
+                    response_serializer=buldoz_dot_v1_dot_extension__pb2.PermissionsResponse.SerializeToString,
+            ),
+            'RenderPermissionDocuments': grpc.unary_unary_rpc_method_handler(
+                    servicer.RenderPermissionDocuments,
+                    request_deserializer=buldoz_dot_v1_dot_extension__pb2.RenderPermissionDocumentsRequest.FromString,
+                    response_serializer=buldoz_dot_v1_dot_extension__pb2.RenderPermissionDocumentsResponse.SerializeToString,
+            ),
+            'CheckPermissions': grpc.unary_unary_rpc_method_handler(
+                    servicer.CheckPermissions,
+                    request_deserializer=buldoz_dot_v1_dot_extension__pb2.CheckPermissionsRequest.FromString,
+                    response_serializer=buldoz_dot_v1_dot_extension__pb2.CheckPermissionsResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -723,6 +775,87 @@ class Extension:
             '/buldoz.v1.Extension/OwnedTypes',
             buldoz_dot_v1_dot_extension__pb2.OwnedTypesRequest.SerializeToString,
             buldoz_dot_v1_dot_extension__pb2.OwnedTypesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Permissions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/buldoz.v1.Extension/Permissions',
+            buldoz_dot_v1_dot_extension__pb2.PermissionsRequest.SerializeToString,
+            buldoz_dot_v1_dot_extension__pb2.PermissionsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RenderPermissionDocuments(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/buldoz.v1.Extension/RenderPermissionDocuments',
+            buldoz_dot_v1_dot_extension__pb2.RenderPermissionDocumentsRequest.SerializeToString,
+            buldoz_dot_v1_dot_extension__pb2.RenderPermissionDocumentsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CheckPermissions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/buldoz.v1.Extension/CheckPermissions',
+            buldoz_dot_v1_dot_extension__pb2.CheckPermissionsRequest.SerializeToString,
+            buldoz_dot_v1_dot_extension__pb2.CheckPermissionsResponse.FromString,
             options,
             channel_credentials,
             insecure,
