@@ -24,6 +24,33 @@ calls, M4 night of 12-17), except a plain ``ApplyResourceChange`` (no client
 token: asked again, a create may happen twice). The checks of injected error
 classes see every answer as it comes (``as_is()``).
 
+Transient: a ``Transient`` answer (extension: an ``Error`` or ``Partial``
+page of class ``TRANSIENT``; plain: an error diagnostic whose summary is
+``"Transient: <code>"``, as the SDK writes it) is sent again too, as the
+engine's executor does (05 § Error taxonomy: 5xx, timeouts, connection reset;
+real AWS: an IAM ``ConnectTimeout``, night of 12-18), at most
+``TRANSIENT_RETRIES`` times, with the same pauses and within the same budget,
+the request unchanged (same client token). Only where a resend cannot make a
+second object (05 § Executor details):
+
+- every read (describe, whoami, observe, identify, import, poll; plain:
+  schemas, validate, plan, read, list, data sources) and an extension
+  ``UPDATE`` / ``DELETE`` (put-style; a delete sent again after its first
+  answer was lost may answer ``NOT_FOUND``, returned as it is);
+- an extension ``CREATE`` only when the driver's optional
+  ``registry_entry(type_name)`` says how its objects are found again: a
+  ``client_token`` type (the provider dedupes the token) is sent again; a
+  type the cloud refuses twice (natural key, derived identity) or whose
+  objects carry the markers from their create (``tag_on_create``) is sent
+  again after a lookup (``Identify`` recover by markers, client token and
+  desired, the driver's ``lag_s`` waited for) found nothing. An object the
+  lookup finds, or the error names (``identifier``), is not created again: the
+  answer is returned and the object deleted by ``cleanup()``. Other types
+  (create-then-tag with no client token, natural key or derived identity:
+  simulation finding F5) and drivers without the hook: returned as it is;
+- never a plain ``ApplyResourceChange`` (no client token, and a plain
+  Terraform tool does not either: plain providers retry inside).
+
 Cleanup: every check deletes what it created, pass or fail (``finally``):
 each kit records the objects its creates made (``apply``) and forgets those
 its deletes removed; ``cleanup()`` deletes the rest, newest first. A delete
@@ -72,9 +99,12 @@ TAXONOMY = {
 }
 
 
-THROTTLE_BUDGET_S = 60.0  # how long one call is asked again while the provider throttles
+THROTTLE_BUDGET_S = 60.0  # how long one call is asked again while the provider throttles (or fails Transient)
+TRANSIENT_RETRIES = 3  # how many times one call answered Transient is sent again (4 sends in all)
 # throttling diagnostics, as the engine's default plain-provider table classifies them (05 § Errors in fallback)
 _THROTTLED_DIAGNOSTIC = re.compile(r"(?i)throttl|rate exceeded|too many requests|RequestLimitExceeded|SlowDown")
+# transient diagnostics: the SDK's "<class>: <code>" summary (plain.py), as provider overlays classify it
+_TRANSIENT_DIAGNOSTIC = re.compile(r"^Transient:")
 
 
 class ContractViolation(AssertionError):
@@ -107,48 +137,63 @@ def require(condition: Any, message: str) -> None:
         raise ContractViolation(message)
 
 
-def _throttled_error(message: Any) -> float | None:
-    """Extension answer: the ``retry_after`` of a ``THROTTLED`` error (0.0 when
-    it gives none), else None."""
-    error = None
+def _error_of(message: Any) -> Any:
+    """Extension answer: its ``Error`` (an observe page's ``Partial`` one too), else None."""
     if "result" in message.DESCRIPTOR.oneofs_by_name:
         kind = message.WhichOneof("result")
         if kind == "error":
-            error = message.error
-        elif kind == "partial":  # an observe page that failed
-            error = message.partial.error
+            return message.error
+        if kind == "partial":  # an observe page that failed
+            return message.partial.error
     elif "error" in message.DESCRIPTOR.fields_by_name and message.HasField("error"):
-        error = message.error
-    if error is None or getattr(error, "class") != pb.Error.THROTTLED:
+        return message.error
+    return None
+
+
+def _retryable_error(message: Any) -> tuple[str, float] | None:
+    """Extension answer: ``("Throttled" | "Transient", retry_after)`` (0.0 when
+    the error gives none) for an error of those classes, else None."""
+    error = _error_of(message)
+    cls = {pb.Error.THROTTLED: "Throttled", pb.Error.TRANSIENT: "Transient"}.get(
+        getattr(error, "class") if error is not None else None)
+    if cls is None:
         return None
-    return error.retry_after.ToTimedelta().total_seconds() if error.HasField("retry_after") else 0.0
+    return cls, error.retry_after.ToTimedelta().total_seconds() if error.HasField("retry_after") else 0.0
 
 
-def _throttled_diagnostic(message: Any) -> float | None:
-    """Plain answer: 0.0 when an error diagnostic is a throttling one (tfplugin6
-    carries no retry_after), else None."""
+def _retryable_diagnostic(message: Any) -> tuple[str, float] | None:
+    """Plain answer: ``("Throttled" | "Transient", 0.0)`` when an error diagnostic
+    is a throttling or a transient one (tfplugin6 carries no retry_after), else None."""
     for name in ("diagnostics", "diagnostic"):
         if name in message.DESCRIPTOR.fields_by_name:
             for d in getattr(message, name):
-                if d.severity == tf.Diagnostic.ERROR and _THROTTLED_DIAGNOSTIC.search(f"{d.summary} {d.detail}"):
-                    return 0.0
+                if d.severity != tf.Diagnostic.ERROR:
+                    continue
+                if _THROTTLED_DIAGNOSTIC.search(f"{d.summary} {d.detail}"):
+                    return "Throttled", 0.0
+                if _TRANSIENT_DIAGNOSTIC.match(d.summary):
+                    return "Transient", 0.0
     return None
 
 
 class _Retrying:
-    """A stub whose calls are made again while the answer is throttled, as the
-    engine's executor does: after the answer's ``retry_after``, else a pause
-    doubling from 0.25 s to 4 s, for up to ``THROTTLE_BUDGET_S``; then the last
-    answer is returned (the check fails on it). A streamed answer comes back as
-    a list. While ``owner.retrying`` is False, and for the ``once`` methods,
-    every answer as it comes."""
+    """A stub whose calls are made again while the answer is throttled or
+    transient, as the engine's executor does: after the answer's
+    ``retry_after``, else a pause doubling from 0.25 s to 4 s, for up to
+    ``THROTTLE_BUDGET_S``, a transient answer at most ``TRANSIENT_RETRIES``
+    times and only when ``resend(method, request, answer)`` allows it (a create
+    may not be sent again); then the last answer is returned (the check fails on
+    it). A streamed answer comes back as a list. While ``owner.retrying`` is
+    False, and for the ``once`` methods, every answer as it comes."""
 
-    def __init__(self, stub: Any, owner: Any, throttled: Callable[[Any], float | None],
-                 once: frozenset[str] = frozenset()):
+    def __init__(self, stub: Any, owner: Any, retryable: Callable[[Any], tuple[str, float] | None],
+                 once: frozenset[str] = frozenset(),
+                 resend: Callable[[str, Any, Any], bool] = lambda method, request, answer: True):
         self._stub = stub
         self._owner = owner
-        self._throttled = throttled
+        self._retryable = retryable
         self._once = once
+        self._resend = resend
 
     def __getattr__(self, name: str) -> Any:
         method = getattr(self._stub, name)
@@ -158,6 +203,7 @@ class _Retrying:
         def call(request: Any, *args: Any, **kwargs: Any) -> Any:
             deadline = time.monotonic() + THROTTLE_BUDGET_S
             pause = 0.25
+            transient_sent = 0
             while True:
                 answer = method(request, *args, **kwargs)
                 if not hasattr(answer, "DESCRIPTOR"):  # a stream
@@ -165,11 +211,16 @@ class _Retrying:
                 if not self._owner.retrying:
                     return answer
                 messages = answer if isinstance(answer, list) else [answer]
-                waits = [w for w in map(self._throttled, messages) if w is not None]
+                found = [r for r in map(self._retryable, messages) if r is not None]
                 now = time.monotonic()
-                if not waits or now >= deadline:
+                if not found or now >= deadline:
                     return answer
-                time.sleep(min(max(waits) or pause, deadline - now))
+                if any(cls == "Transient" for cls, _ in found):
+                    if transient_sent >= TRANSIENT_RETRIES or not self._resend(name, request, answer):
+                        return answer
+                    transient_sent += 1
+                    now = time.monotonic()  # the create's lookup (resend) may have taken a while
+                time.sleep(max(0.0, min(max(w for _, w in found) or pause, deadline - now)))
                 pause = min(pause * 2, 4.0)
 
         return call
@@ -182,7 +233,7 @@ class _Throttling:
 
     @contextlib.contextmanager
     def as_is(self) -> Iterator[None]:
-        """Within: throttled answers are not asked again (checks of injected error classes)."""
+        """Within: throttled and transient answers are not asked again (checks of injected error classes)."""
         self.retrying = False
         try:
             yield
@@ -216,6 +267,10 @@ class Driver(Protocol):
     # attribute ``name`` mean the same (a policy document with its principals in
     # another order). An import has no earlier value to keep, so it may spell a
     # value the cloud's way (default: exact equality).
+    # optional ``registry_entry(type_name) -> Mapping | None``: the type's registry
+    # entry (its ``ownership`` and ``identity``), for the kit to tell whether a
+    # create answered Transient may be sent again (module docstring § Transient).
+    # Default: never sent again.
 
     def samples(self) -> dict[str, Sample]:
         """Roles: ``tagged`` (provider-assigned id, tag on create), ``late_tag``
@@ -250,11 +305,54 @@ class PlainDriver(Driver, Protocol):
 
 class Kit(_Throttling):
     def __init__(self, channel: Any, driver: Driver):
-        self.stub = _Retrying(pb_grpc.ExtensionStub(channel), self, _throttled_error)
+        self.stub = _Retrying(pb_grpc.ExtensionStub(channel), self, _retryable_error, resend=self._resend)
         self.driver = driver
         self.backend = pb.BackendConfig(backend_id=driver.backend_id, config=_jv(driver.config))
         self._codec: pb.OwnershipCodec | None = None
         self._made: dict[bytes, tuple[str, Any]] = {}  # identifier JSON -> (type, identifier): to delete
+
+    # -- transient answers ---------------------------------------------------------
+
+    def _resend(self, method: str, request: Any, answer: Any) -> bool:
+        """May a call answered ``Transient`` be sent again? Any but a create (module
+        docstring § Transient)."""
+        if method != "Apply" or request.op != pb.ApplyRequest.CREATE:
+            return True
+        return self._resend_create(request, answer.error)
+
+    def _resend_create(self, request: pb.ApplyRequest, error: pb.Error) -> bool:
+        """05 § Executor details, as the engine decides it: a create whose answer
+        was lost is sent again (same client token) only when that cannot make a
+        second object."""
+        if error.identifier.json:  # made, then its tag call failed: never created again
+            self._remember(request.type, error.identifier)
+            return False
+        entry = getattr(self.driver, "registry_entry", lambda _type: None)(request.type)
+        if not entry:
+            return False  # nothing tells how its objects are found again
+        ownership, identity = entry.get("ownership") or {}, entry.get("identity") or {}
+        idempotency = ownership.get("idempotency") or "none"
+        if idempotency == "client_token" and request.client_token:
+            return True  # the provider answers the first attempt's object for the same token
+        refused_twice = idempotency == "natural_key" or bool(identity.get("natural_key")) \
+            or identity.get("assigned") == "derived"
+        marked = bool(ownership.get("tag_property") and ownership.get("tag_on_create") and request.ownership_tags)
+        if not (refused_twice or marked):
+            return False  # simulation finding F5: an object nothing could find, a second one
+        # the lost attempt's object, if it made one (the lists may lag: lag_s)
+        found = eventually(
+            lambda: self.stub.Identify(pb.IdentifyRequest(
+                phase=pb.PHASE_APPLY, backend=self.backend, type=request.type, mode=pb.IdentifyRequest.RECOVER,
+                desired=request.desired, client_token=request.client_token,
+                ownership_tags=request.ownership_tags)),
+            lambda r: r.WhichOneof("result") != "not_found", _lag(self.driver))
+        kind = found.WhichOneof("result")
+        if kind == "found" and request.ownership_tags:  # found by this kit's markers: ours, deleted at cleanup
+            self._remember(request.type, found.found.identifier)
+        return kind == "not_found"
+
+    def _remember(self, type_name: str, identifier: pb.JsonValue) -> None:
+        self._made[identifier.json] = (type_name, pb.JsonValue(json=identifier.json))
 
     # -- helpers -----------------------------------------------------------------
 
@@ -300,7 +398,7 @@ class Kit(_Throttling):
         if op == pb.ApplyRequest.CREATE and kind in ("done", "pending"):
             identifier = getattr(result, kind).identifier
             if identifier.json:
-                self._made[identifier.json] = (type_name, pb.JsonValue(json=identifier.json))
+                self._remember(type_name, identifier)
         elif op == pb.ApplyRequest.DELETE and kind == "done":
             self._made.pop(request.identifier.json, None)
 
@@ -598,14 +696,15 @@ def _no_errors(diagnostics: Any, what: str) -> None:
 
 class PlainKit(_Throttling):
     """Drives the tfplugin6 surface like a plain Terraform tool, in JSON or
-    msgpack ``DynamicValue``s (throttled answers asked again, as the engine does)."""
+    msgpack ``DynamicValue``s (throttled and transient answers asked again, as the engine does)."""
 
     def __init__(self, channel: Any, driver: PlainDriver, encoding: str = "json"):
         if encoding not in ("json", "msgpack"):
             raise ValueError(f"encoding must be json or msgpack, not {encoding!r}")
         # ApplyResourceChange is not asked again: tfplugin6 has no client token, and a
-        # create throttled after it succeeded (its read-back) would create a second object
-        self.stub = _Retrying(tf_grpc.ProviderStub(channel), self, _throttled_diagnostic,
+        # create throttled (or transient) after it succeeded (its read-back) would
+        # create a second object
+        self.stub = _Retrying(tf_grpc.ProviderStub(channel), self, _retryable_diagnostic,
                               once=frozenset({"ApplyResourceChange"}))
         self.driver = driver
         self.encoding = encoding
