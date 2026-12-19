@@ -73,7 +73,7 @@ def test_fake_registry_entries_valid_in_both():
 
 
 def test_plan_schema_refs_resolve_offline():
-    """plan.schema.json $refs ir and registry-entry by $id: resolved locally."""
+    """plan.schema.json $refs ir, registry-entry and permissions by $id: resolved locally."""
     fast, slow = schema.validator("plan"), python_only("plan")
     assert errors(fast, {}) == errors(slow, {})
     assert errors(fast, {"plan_version": 1, "actions": [{"after": 3}]}) == errors(

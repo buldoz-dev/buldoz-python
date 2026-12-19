@@ -215,6 +215,8 @@ def test_calls_for_lists_and_unsupported(registry):
     assert ops("fake:Composite", "update:create") is None and ops("fake:Composite", "update:nope") is None
     assert ops("fake:Tagged", "lookup:fn") is None
     assert perm.calls_for(None, perm.Query(0, "secrets", "", "get_secret"))[0].op == "get_secret"
+    [check] = perm.calls_for(None, perm.Query(0, "observe", "", "check_permissions"))  # the pre-apply check
+    assert (check.op, check.target, perm.labels_for(check)) == ("check_permissions", "type", ["read"])
     assert perm.calls_for(None, perm.Query(0, "resolve", "", "lookup:caller")) is None
     # updates of a type that sends nothing: a read (Extension._apply)
     assert [c.op for c in perm.calls_for(registry.get("fake:Tagged"), perm.Query(
