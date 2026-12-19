@@ -290,9 +290,33 @@ def _dynamic(value: Any, wire_type: Type) -> Any:
     type is not the type its literal implies (a ``list(string)`` decodes to a
     Python list, which would re-encode as a tuple: Terraform then refuses the
     value, "planned value TupleVal does not match ListVal")."""
-    if value is None or isinstance(value, Unknown) or implied_type(value) == wire_type:
+    if value is None or isinstance(value, Unknown) or _implies(value, wire_type):
         return value
     return Typed(wire_type, value)
+
+
+def _implies(value: Any, t: Type) -> bool:
+    """``implied_type(value) == t``, walking ``value`` against ``t`` instead of
+    building its implied type (a dynamic slot's value, read after read)."""
+    if isinstance(value, Typed):
+        return value.type == t
+    if value is None or isinstance(value, Unknown):
+        return isinstance(t, Dynamic)
+    if isinstance(value, bool):
+        return t == BOOL
+    if isinstance(value, int | float | Decimal):
+        return t == NUMBER
+    if isinstance(value, str):
+        return t == STRING
+    if isinstance(value, list | tuple):
+        return isinstance(t, TupleType) and len(t.elements) == len(value) \
+            and all(_implies(v, e) for v, e in zip(value, t.elements, strict=True))
+    if isinstance(value, Mapping):
+        if not isinstance(t, ObjectType) or t.optional or len(t.attributes) != len(value):
+            return False
+        by_name = {str(k): v for k, v in value.items()}
+        return all(name in by_name and _implies(by_name[name], at) for name, at in t.attributes)
+    return implied_type(value) == t  # not a cty value: implied_type says so
 
 
 def plain(value: Any) -> Any:
@@ -562,9 +586,10 @@ def _to_wire(value: Any, t: Type, path: tuple[Any, ...]) -> Any:
         if value is None or isinstance(value, Unknown):
             # marshal.go:55-68: a null or unknown of dynamic type is bare (nil / d4 00 00).
             return None if value is None else msgpack.ExtType(_EXT_UNKNOWN, b"\x00")
-        inner_type = implied_type(value)
-        inner = value.value if isinstance(value, Typed) else value
-        return [type_json(inner_type), _to_wire(inner, inner_type, path)]  # dynamic.go:16-30
+        if isinstance(value, Typed):
+            return [type_json(value.type), _to_wire(value.value, value.type, path)]  # dynamic.go:16-30
+        text, wire = _implied_wire(value, path)
+        return [text.encode("utf-8"), wire]
     if isinstance(value, Typed):
         value = value.value
     if isinstance(value, Unknown):
@@ -602,6 +627,35 @@ def _to_wire(value: Any, t: Type, path: tuple[Any, ...]) -> Any:
             raise CtyError(f"unsupported attributes {extra}", path)
         return {k: _to_wire(value.get(k), attrs[k], (*path, k)) for k in sorted(attrs)}  # marshal.go:167-195
     raise CtyError(f"cannot encode type {t!r}", path)
+
+
+def _implied_wire(value: Any, path: tuple[Any, ...]) -> tuple[str, Any]:
+    """``(type JSON, wire value)`` of a dynamic slot's literal: ``type_json(
+    implied_type(value))`` and ``_to_wire(value, implied_type(value))`` in one
+    pass, without building the type (byte-equal to both)."""
+    if value is None:
+        return '"dynamic"', None
+    if isinstance(value, Unknown):
+        return '"dynamic"', msgpack.ExtType(_EXT_UNKNOWN, b"\x00")  # marshal.go:55-68: bare
+    if isinstance(value, Typed):
+        return type_json(value.type).decode("utf-8"), _to_wire(value.value, value.type, path)
+    if isinstance(value, bool):
+        return '"bool"', value
+    if isinstance(value, int | float | Decimal):
+        return '"number"', _number_wire(_check_number(value, path))
+    if isinstance(value, str):
+        return '"string"', value
+    if isinstance(value, list | tuple):
+        parts = [_implied_wire(v, (*path, i)) for i, v in enumerate(value)]
+        return '["tuple",[' + ",".join(t for t, _ in parts) + "]]", [w for _, w in parts]
+    if isinstance(value, Mapping):
+        by_name = {str(k): v for k, v in value.items()}
+        names = sorted(by_name)
+        parts = [_implied_wire(by_name[n], (*path, n)) for n in names]
+        keys = [_go_json(n).decode("utf-8") for n in names]
+        return ('["object",{' + ",".join(f"{k}:{t}" for k, (t, _) in zip(keys, parts, strict=True)) + "}]",
+                {n: w for n, (_, w) in zip(names, parts, strict=True)})
+    raise CtyError(f"no cty type for a Python {type(value).__name__}", path)
 
 
 def decode_msgpack(data: bytes, t: Type) -> Any:
