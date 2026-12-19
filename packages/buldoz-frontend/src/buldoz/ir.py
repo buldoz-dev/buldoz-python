@@ -40,6 +40,11 @@ def build_ir() -> dict[str, Any]:
     from .synth import runtime
 
     state = program()
+    for resource in state.resources.values():
+        if resource._info.deferred_required:  # 12 § A9: required add_ lists, checked when synth ends
+            from .compound import check_deferred_required
+
+            check_deferred_required(resource)
     hello = runtime.hello()
     root = program_root()
     entry = state.entry or (sys.argv[0] if sys.argv and sys.argv[0] else None)

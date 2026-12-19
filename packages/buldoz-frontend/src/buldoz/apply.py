@@ -135,6 +135,8 @@ def _resolve_ref(address: str, path: list[Any]) -> tuple[bool, Any]:
     cache_key = (address, tuple(path))
     if cache_key in state.known_cache:
         return state.known_cache[cache_key]
+    if path:  # 12 § A9: a later set_/add_ of this path is fe.changed_after_read
+        state.reads.setdefault(address, []).append(cache_key[1])
     resource = state.resources.get(address)
     if resource is None:
         return False, None
