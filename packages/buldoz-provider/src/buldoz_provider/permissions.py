@@ -255,12 +255,14 @@ def calls_for(spec: TypeSpec | None, query: Query) -> list[Call] | None:
     answers ``unsupported`` unless it knows better."""
     op = query.operation
     if spec is None:
+        # check_permissions (18 § Checking, M7.3): the engine's pre-apply
+        # check itself, the CheckPermissions call under `check_with`
         untyped = {"get_secret": "get_secret", "put_secret": "put_secret", "secret_meta": "secret_meta",
                    "wrap_key": "kms_wrap", "unwrap_key": "kms_unwrap", "owned_types": "owned_types",
-                   "events": "events"}
+                   "events": "events", "check_permissions": "check_permissions"}
         if op not in untyped:
             return None
-        target = "type" if op in ("owned_types", "events") else "uri"
+        target = "type" if op in ("owned_types", "events", "check_permissions") else "uri"
         return [Call(untyped[op], target=target, marked="none")]
     tagged = bool(spec.tag_property)
     if op == "create":
@@ -339,7 +341,7 @@ def labels_for(call: Call) -> list[str]:
     """A default classification of one call (a provider MAY refine it)."""
     if call.op in ("list", "find_by_token", "owned_types", "events"):
         return ["list"]
-    if call.op in ("read", "poll", "get_secret", "secret_meta", "kms_wrap", "kms_unwrap"):
+    if call.op in ("read", "poll", "get_secret", "secret_meta", "kms_wrap", "kms_unwrap", "check_permissions"):
         return ["read"]
     if call.op in ("tag", "untag") or (call.op == "update" and call.step == "tags"):
         return ["tagging"]
