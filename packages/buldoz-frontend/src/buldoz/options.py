@@ -103,6 +103,8 @@ class ResourceOptions:
             self.aliases = list(options.get("aliases") or [])
             self.import_ = options.get("import_")
             self.additional_secret_outputs = list(options.get("additional_secret_outputs") or [])
+            if self.parent is not None or self.provider is not None or self.providers or self.depends_on:
+                _refuse_handles(self)
 
     @staticmethod
     def merge(base: ResourceOptions | None, extra: ResourceOptions | None) -> ResourceOptions:
@@ -118,6 +120,20 @@ class ResourceOptions:
             else:
                 setattr(merged, key, theirs if theirs is not None else mine)
         return merged
+
+
+def _refuse_handles(opts: ResourceOptions) -> None:
+    """A property handle (12 § A9) is not a resource: ``fe.not_a_resource``."""
+    from .compound import PropertyHandle, refuse_handle
+
+    providers = opts.providers.values() if isinstance(opts.providers, Mapping) else (opts.providers or [])
+    for option, values in (("parent", [opts.parent]), ("provider", [opts.provider]), ("providers", providers),
+                           ("depends_on", opts.depends_on)):
+        for value in values:
+            if isinstance(value, PropertyHandle):
+                from .origin import capture
+
+                refuse_handle(value, f"ResourceOptions({option}=…)", capture(2)[0])
 
 
 @dataclass

@@ -106,6 +106,13 @@ class _RemoteResource:
                 if isinstance(value, dict) and value.get("$t") == "secret":
                     return Output(value, known=False, sensitive=True)
                 return Output(value, known=True)
+        if name.startswith(("set_", "add_")):
+            from .origin import capture
+
+            raise BuldozError(
+                f"{self._stack}/{self._address}.{name}(): another stack's resource cannot be configured from here; "
+                "configuring part of an object this stack does not own is not supported (12 § A9)",
+                capture()[0], code="fe.unsupported")
         raise AttributeError(f"{self._stack}/{self._address} has no attribute {name!r}")
 
     def __repr__(self) -> str:

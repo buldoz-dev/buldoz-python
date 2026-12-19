@@ -48,6 +48,24 @@ fn = aws.lambda_.Function(...)            # `lambda` is a keyword: `lambda_`
   `buldoz.secret_ref("ssm:/…")`), dynamic providers, the Automation API,
   `transformations` / `transforms`.
 
+## Compound settings (versioning, encryption, rules)
+
+`pulumi_aws` splits an S3 bucket into `BucketVersioningV2`,
+`BucketServerSideEncryptionConfigurationV2`, `BucketLifecycleConfigurationV2`…
+In Buldoz they are properties of the one bucket: pass them to the
+constructor (as aws-native), or call the generated methods (12 § A9):
+
+```python
+site = aws.s3.Bucket("site")
+site.set_versioning(status="Enabled")             # once per property
+rule = site.add_lifecycle_rule(id="logs", status="Enabled", expiration_in_days=30)   # any number, in order
+aws.ssm.Parameter("rule", type="String", value=rule.id)   # a handle: values are refs, not a resource
+```
+
+No chaining, and a handle has no address (`depends_on=[rule]` is an error:
+depend on `site`). Methods come with the registry bundle (`methods`); a
+bundle built before them has none.
+
 ## Names and addresses
 
 - The first argument is the resource's **address** within the stack; it

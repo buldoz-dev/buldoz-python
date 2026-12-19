@@ -62,6 +62,8 @@ class Program:
     known_cache: dict[tuple[str, tuple], tuple[bool, Any]] = field(default_factory=dict)
     # apply() results per (function, inputs): a function runs at most once per synth.
     apply_cache: dict[tuple[int, str], tuple[Any, Any]] = field(default_factory=dict)
+    # Property paths apply()/known read, per address: set_/add_ must not change them afterwards (12 § A9).
+    reads: dict[str, list[tuple]] = field(default_factory=dict)
     armed: bool = False
     root: str | None = None
     entry: str | None = None

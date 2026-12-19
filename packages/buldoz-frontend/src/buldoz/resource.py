@@ -170,6 +170,20 @@ class _TypeInfo:
                     self.aliases[alias] = pointer[1:]
                 if "autoname" in meta:
                     self.naming = self.names.get(pointer)
+        # 12 § A9: generated set_/add_ methods, name -> (kind, registry path)
+        self.methods: dict[str, tuple[str, tuple[str, ...]]] = {}
+        self.add_pointers: set[str] = set()
+        self.deferred_required: list[tuple[tuple[str, ...], str]] = []  # (parent path, required add_ list)
+        for pointer, stem in (entry.get("methods") or {}).items():
+            path = tuple(p.replace("~1", "/").replace("~0", "~") for p in pointer.split("/")[1:])
+            node = self.schema_at(list(path))
+            kind = "set" if len(path) == 1 and "properties" in node else "add"
+            self.methods[f"{kind}_{stem}"] = (kind, path)
+            if kind == "add":
+                self.add_pointers.add(pointer)
+                holder = self.schema_at(list(path[:-1])) if len(path) > 1 else self.resolve(self.schema)
+                if path[-1] in holder.get("required", []):
+                    self.deferred_required.append((path[:-1], path[-1]))
 
     def hint(self, word: str, candidates: list[str] | None = None) -> str:
         """``"; did you mean 'queue_name'?"`` for a top-level name, or ``""``."""
@@ -468,7 +482,7 @@ def _convert(info: _TypeInfo, value: Any, path: list[Any], origin: Any) -> Any:
                 name = key
             out[name] = _convert(info, item, [*path, name], origin)
         for required in schema.get("required", []) if path else []:
-            if required not in out:
+            if required not in out and info.pointer([*path, required]) not in info.add_pointers:
                 raise BuldozError(
                     f"{info.type_name}: missing {info.display([*path, required]).rsplit('.', 1)[-1]!r} "
                     f"in {info.display(path)}", origin, code="fe.missing_required"
@@ -535,6 +549,7 @@ class Resource:
                 f"{first_resource._info.type_name}){hint}", origin, code="fe.duplicate_address"
             )
         self._name, self._key, self._address, self._origin = resource_name, key, address, origin
+        self._filled: dict[str, str] | None = None  # 12 § A9: property -> what filled it (set_/add_)
 
         # None means "not set", as in Pulumi: the property is left out (and a
         # naming property gets its autoname), whichever way it is passed.
@@ -589,7 +604,8 @@ class Resource:
 
         _check_derived_identity(info, properties, origin)
         for required in info.schema.get("required", []):
-            if required not in properties and f"/{required}" not in _autonamed(info):
+            if required not in properties and f"/{required}" not in _autonamed(info) \
+                    and f"/{required}" not in info.add_pointers:  # 12 § A9: checked when synth ends
                 raise BuldozError(
                     f"{info.type_name}: missing required property {info.names.get('/' + required, required)!r}",
                     origin, code="fe.missing_required",
@@ -865,4 +881,9 @@ def resource_class(type_name: str, entry: dict[str, Any]) -> type[Resource]:
     class_name = re.split(r"[:/]", type_name)[-1].split("@")[0]
     info = _TypeInfo(type_name, entry)
     doc = entry.get("description") or f"{type_name} (built from the registry)."
-    return type(class_name, (Resource,), {"_info": info, "__doc__": doc, "__module__": f"buldoz.providers.{info.ns}"})
+    namespace: dict[str, Any] = {"_info": info, "__doc__": doc, "__module__": f"buldoz.providers.{info.ns}"}
+    if info.methods:
+        from .compound import add_methods
+
+        add_methods(namespace, info)
+    return type(class_name, (Resource,), namespace)

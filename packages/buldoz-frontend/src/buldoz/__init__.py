@@ -26,6 +26,7 @@ if TYPE_CHECKING:  # what editors and type checkers see; at run time the names l
     from .api import moved_out as moved_out
     from .components import ComponentResource as ComponentResource
     from .components import group as group
+    from .compound import PropertyHandle as PropertyHandle
     from .config import Config as Config
     from .config import ConfigMissingError as ConfigMissingError
     from .config import get_project as get_project
@@ -66,6 +67,7 @@ _EXPORTS = {
     "data_source": ("api", "data_source"),
     "inventory": ("api", "inventory"),
     "Resource": ("resource", "Resource"),
+    "PropertyHandle": ("compound", "PropertyHandle"),
     "Provider": ("resource", "Provider"),
     "ComponentResource": ("components", "ComponentResource"),
     "group": ("components", "group"),

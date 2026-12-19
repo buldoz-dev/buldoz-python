@@ -112,6 +112,9 @@ class _LazyType:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._resolve(), name)
 
+    def __dir__(self) -> list[str]:  # the class's members, generated set_/add_ methods included (12 § A9)
+        return dir(self._resolve())
+
     def __repr__(self) -> str:
         return f"<buldoz type {self._type_name}>"
 
