@@ -32,6 +32,7 @@ Sources (go-cty @5203df261916, ``cty/msgpack`` and ``cty/json``; OpenTofu
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 from collections.abc import Iterable, Mapping
@@ -163,10 +164,18 @@ def parse_type(data: bytes | str | Any) -> Type:
     if isinstance(data, bytes | bytearray):
         data = data.decode("utf-8")
     if isinstance(data, str) and data[:1] in ('"', "["):
-        try:
-            data = json.loads(data)
-        except ValueError as exc:
-            raise CtyError(f"invalid type JSON: {exc}") from None
+        return _parse_type_json(data)
+    return _parse_type(data)
+
+
+@functools.lru_cache(maxsize=4096)
+def _parse_type_json(text: str) -> Type:
+    """Types are immutable: the type half of every dynamic value a decode
+    meets (the same few types, value after value) is parsed once."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise CtyError(f"invalid type JSON: {exc}") from None
     return _parse_type(data)
 
 
@@ -225,9 +234,11 @@ def _go_json(raw: Any) -> bytes:
     return text.encode("utf-8")
 
 
+@functools.lru_cache(maxsize=4096)
 def type_json(t: Type) -> bytes:
     """go-cty ``cty/json.go:16`` (MarshalJSON): ``"string"``, ``["list","number"]``,
-    ``["object",{"a":"bool"}]`` (+ sorted optional names), ``["tuple",[…]]``."""
+    ``["object",{"a":"bool"}]`` (+ sorted optional names), ``["tuple",[…]]``.
+    Memoized (types are immutable): every dynamic value encoded carries one."""
     return _go_json(_type_raw(t))
 
 
