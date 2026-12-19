@@ -38,7 +38,7 @@ from .gen.buldoz.v1 import extension_pb2 as pb
 from .registry import TypeSpec
 
 __all__ = [
-    "Call", "Query", "READ_ONLY_PHASES", "WRITE_LABELS", "allows", "calls_for", "condition_holds", "known",
+    "CONDITION_KINDS_PB", "Call", "Query", "READ_ONLY_PHASES", "WRITE_LABELS", "allows", "calls_for", "condition_holds", "known",
     "labels_for", "marker_conditions", "phase_violations", "query_from_pb", "requirement_from_pb", "requirement_pb",
     "selector_covers",
 ]
@@ -55,6 +55,7 @@ _CERTAINTY_NAMES = {v: k for k, v in _CERTAINTY.items()}
 _KINDS = {"request_tag": pb.REQUEST_TAG, "resource_tag": pb.RESOURCE_TAG, "request_tag_keys": pb.REQUEST_TAG_KEYS,
           "native": pb.NATIVE}
 _KIND_NAMES = {v: k for k, v in _KINDS.items()}
+CONDITION_KINDS_PB = dict(_KINDS)  # neutral condition kind -> ConditionKind
 
 
 # --------------------------------------------------------------------------- wire forms
