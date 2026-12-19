@@ -32,6 +32,15 @@ Values cross the wire as JSON (``JsonValue``).
 When ``config`` says ``extension: false``, every RPC answers gRPC
 ``UNIMPLEMENTED``: the provider then looks like a plain Terraform provider
 (07 § Plain-provider mode), served by ``buldoz_provider.plain``.
+
+Permissions (18, proposal; M7.2): a provider serving the capability
+returns it from ``permissions_capability()`` (and puts it in its
+``Describe``), maps each call of the operation API to its native
+permissions in ``call_requirements()`` (the SDK knows which calls each
+engine operation makes: ``permissions.calls_for``), and implements
+``render_permission_documents()`` / ``check_permissions()`` for the formats
+and the check it advertises. ``Permissions`` and
+``RenderPermissionDocuments`` are pure: no cloud call.
 """
 
 from __future__ import annotations
@@ -49,6 +58,15 @@ from google.protobuf import duration_pb2, timestamp_pb2
 from .errors import CloudError
 from .gen.buldoz.v1 import extension_pb2 as pb
 from .gen.buldoz.v1 import extension_pb2_grpc as pb_grpc
+from .permissions import (
+    Call,
+    Query,
+    calls_for,
+    labels_for,
+    query_from_pb,
+    requirement_from_pb,
+    requirement_pb,
+)
 from .registry import Registry, TypeSpec, strip_paths
 from .tags import dropped_tags, put_tags, tag_map, tags_in_format, tags_list
 
@@ -726,3 +744,117 @@ class Extension(pb_grpc.ExtensionServicer):
         except CloudError as exc:
             return pb.UnwrapKeyResponse(error=error_pb(exc))
         return pb.UnwrapKeyResponse(plaintext=base64.b64decode(out["plaintext"]))
+
+    # -- permissions (18, proposal: M7.2) ------------------------------------------------
+
+    def permissions_capability(self, instance: dict[str, Any] | None = None) -> pb.PermissionsCapability | None:
+        """What this provider serves of 18's capability (hook; also its
+        ``Describe``'s ``Capabilities.permissions``). None: nothing, every
+        permissions RPC answers UNIMPLEMENTED."""
+        return None
+
+    def call_requirements(self, spec: TypeSpec | None, call: Call, query: Query,
+                          instance: dict[str, Any]) -> list[dict[str, Any]] | None:
+        """The native requirements of one call of the operation API (hook):
+        neutral requirements (``action``, ``resource``, ``conditions``…;
+        ``phase``, ``labels``, ``certainty``, ``note`` default from the query
+        and the call). None: no data (the answer is ``unsupported``). Pure:
+        never a cloud call."""
+        return None
+
+    def permission_requirements(self, spec: TypeSpec | None, query: Query,
+                                instance: dict[str, Any]) -> list[dict[str, Any]] | None:
+        """One query's answer: the calls ``calls_for`` says the SDK makes,
+        each mapped by ``call_requirements``; None (``unsupported``) when
+        either has nothing to say. A provider overrides it for operations
+        the SDK does not make (``lookup:<fn>``)."""
+        calls = calls_for(spec, query)
+        if calls is None:
+            return None
+        out: list[dict[str, Any]] = []
+        for call in calls:
+            reqs = self.call_requirements(spec, call, query, instance)
+            if reqs is None:
+                return None
+            for req in reqs:
+                out.append({"phase": query.phase, "conditions": [], "contingent": False,
+                            "certainty": "conditional" if call.when else "always", "labels": labels_for(call),
+                            "note": call.note + (f" ({call.when})" if call.when else ""), **req})
+        return out
+
+    def render_permission_documents(self, requirements: list[dict[str, Any]],
+                                    request: pb.RenderPermissionDocumentsRequest
+                                    ) -> pb.RenderPermissionDocumentsResponse:
+        """Native documents for ``requirements`` in ``request.format`` (hook,
+        pure): every requirement covered by a document's
+        ``requirement_indexes`` or listed in ``not_rendered``."""
+        raise NotImplementedError
+
+    def check_permissions(self, principal: str, requirements: list[dict[str, Any]], cloud: CloudSession,
+                          request: pb.CheckPermissionsRequest) -> pb.CheckPermissionsResponse:
+        """One decision per requirement for ``principal`` (hook), asked of the
+        cloud's checking API through ``cloud`` (the request phase's
+        credentials). ``unknown`` is never ``allowed``."""
+        raise NotImplementedError
+
+    def _capability(self, context: grpc.ServicerContext, backend: pb.BackendConfig, what: str
+                    ) -> pb.PermissionsCapability:
+        self._gate(context, backend)
+        cap = self.permissions_capability(self._instance(backend) if backend.config.json else None)
+        served = cap is not None and {"requirements": cap.requirements, "check": cap.check,
+                                      "render": bool(cap.render_formats)}[what]
+        if not served:
+            context.abort(grpc.StatusCode.UNIMPLEMENTED, f"permissions: {what} not served by this provider")
+        return cap
+
+    def Permissions(self, request, context):  # noqa: N802
+        """18 § permissions: pure, one answer per query, in order."""
+        self._capability(context, request.backend, "requirements")
+        instance = self._instance(request.backend)
+        answers = []
+        for msg in request.queries:
+            query = query_from_pb(msg)
+            answer = pb.PermissionsResponse.Answer(query_id=msg.query_id)
+            spec = None
+            if query.type:
+                try:
+                    spec = self._registry.get(query.type)
+                except KeyError:
+                    answer.error.CopyFrom(error_pb(CloudError({"class": "Invalid", "code": "UnknownType",
+                                                               "message": f"unknown type {query.type!r}"})))
+                    answers.append(answer)
+                    continue
+            try:
+                reqs = self.permission_requirements(spec, query, instance)
+            except CloudError as exc:
+                answer.error.CopyFrom(error_pb(exc))
+            else:
+                if reqs is None:
+                    answer.unsupported = True
+                else:
+                    answer.requirements.extend(requirement_pb(r) for r in reqs)
+            answers.append(answer)
+        return pb.PermissionsResponse(answers=answers)
+
+    def RenderPermissionDocuments(self, request, context):  # noqa: N802
+        """18 § render: pure."""
+        cap = self._capability(context, request.backend, "render")
+        if request.format not in cap.render_formats:
+            return pb.RenderPermissionDocumentsResponse(error=error_pb(CloudError({
+                "class": "Invalid", "code": "UnknownFormat",
+                "message": f"format {request.format!r} not served (one of {', '.join(cap.render_formats)})"})))
+        try:
+            return self.render_permission_documents([requirement_from_pb(r) for r in request.requirements], request)
+        except (CloudError, ValueError) as exc:
+            err = exc if isinstance(exc, CloudError) else CloudError({"class": "Invalid", "code": "BadRequirement",
+                                                                     "message": str(exc)})
+            return pb.RenderPermissionDocumentsResponse(error=error_pb(err))
+
+    def CheckPermissions(self, request, context):  # noqa: N802
+        """18 § check: the cloud's checking API, under the request phase's credentials."""
+        self._capability(context, request.backend, "check")
+        try:
+            return self.check_permissions(request.principal, [requirement_from_pb(r) for r in request.requirements],
+                                          self._cloud(request), request)
+        except CloudError as exc:
+            return pb.CheckPermissionsResponse(error=error_pb(exc))
