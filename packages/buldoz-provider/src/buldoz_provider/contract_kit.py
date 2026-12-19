@@ -1128,7 +1128,10 @@ def plain_check_lifecycle(kit: PlainKit) -> None:
                               resource.identity if resource.HasField("identity") else None)
     require(isinstance(imported_state, dict), "read after import: no state")
     for name, value in state.items():
-        if not attributes[name].sensitive:
+        # nested blocks are not among the plain attributes, and a block itself
+        # is never sensitive (only attributes inside it can be)
+        attribute = attributes.get(name)
+        if attribute is None or not attribute.sensitive:
             got = imported_state.get(name)
             require(_same_value(kit.driver, sample.type, name, got, value), f"import: {name} = {got!r}, want {value!r}")
 

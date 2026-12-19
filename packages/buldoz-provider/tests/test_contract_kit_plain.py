@@ -46,7 +46,11 @@ def _attr(name: str, t: bytes = S, **flags: bool) -> tf.Schema.Attribute:
 
 BUS = tf.Schema(version=0, block=tf.Schema.Block(attributes=[
     _attr("id", optional=True, computed=True), _attr("arn", computed=True), _attr("name", required=True),
-    _attr("description", optional=True), _attr("tags", M, optional=True)]))
+    _attr("description", optional=True), _attr("tags", M, optional=True)],
+    # a nested block, as hashicorp/aws's event bus has (dead_letter_config): the
+    # kit's comparisons must not look blocks up among the plain attributes
+    block_types=[tf.Schema.NestedBlock(type_name="dead_letter_config", nesting=tf.Schema.NestedBlock.LIST,
+                                       block=tf.Schema.Block(attributes=[_attr("arn", optional=True)]))]))
 OTHER = tf.Schema(version=0, block=tf.Schema.Block(attributes=[_attr("id", optional=True, computed=True)]))
 PROVIDER = tf.Schema(block=tf.Schema.Block(attributes=[_attr("region", optional=True),
                                                        _attr("access_key", optional=True)]))
