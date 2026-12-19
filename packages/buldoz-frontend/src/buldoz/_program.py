@@ -23,17 +23,24 @@ __all__ = ["Program", "UnknownAtSynth", "BuldozError", "program", "reset"]
 
 
 class BuldozError(Exception):
-    """A user error in a Buldoz program. ``origin`` points at the user's line."""
+    """A user error in a Buldoz program. ``origin`` points at the user's line;
+    ``code`` is the language-neutral error code of 12 § A7 (``fe.*``), the
+    one the front-end conformance fixtures expect."""
 
-    def __init__(self, message: str, origin: dict[str, Any] | None = None):
+    default_code = "fe.error"
+
+    def __init__(self, message: str, origin: dict[str, Any] | None = None, *, code: str | None = None):
         where = f" ({origin['file']}:{origin['line']})" if origin else ""
         super().__init__(f"{message}{where}")
         self.message = message
         self.origin = origin
+        self.code = code or self.default_code
 
 
 class UnknownAtSynth(BuldozError):
     """A value only known at apply was inspected at synth (12 § B3)."""
+
+    default_code = "fe.unknown_at_synth"
 
 
 @dataclass

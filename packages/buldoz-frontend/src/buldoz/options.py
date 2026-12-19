@@ -87,8 +87,8 @@ class ResourceOptions:
 
                     origin = capture()[0]
                     if name in _UNSUPPORTED:
-                        raise BuldozError(f"ResourceOptions({name}=…): {_UNSUPPORTED[name]}", origin)
-                    raise BuldozError(f"ResourceOptions has no option {name!r}{did_you_mean(name, _SUPPORTED)}", origin)
+                        raise BuldozError(f"ResourceOptions({name}=…): {_UNSUPPORTED[name]}", origin, code="fe.unsupported")
+                    raise BuldozError(f"ResourceOptions has no option {name!r}{did_you_mean(name, _SUPPORTED)}", origin, code="fe.invalid_option")
             self.parent = options.get("parent")
             self.provider = options.get("provider")
             self.providers = options.get("providers")
@@ -172,7 +172,7 @@ def go_duration_to_iso(value: str) -> str:
     """``"1h30m"`` → ``"PT1H30M"`` (Pulumi's custom_timeouts use Go durations;
     the IR uses ISO 8601). ISO input is passed through."""
     if not isinstance(value, str) or not value:
-        raise BuldozError(f"invalid duration {value!r}")
+        raise BuldozError(f"invalid duration {value!r}", code="fe.invalid_option")
     if value.startswith("P"):
         return value
     position, seconds = 0, 0.0
@@ -182,10 +182,10 @@ def go_duration_to_iso(value: str) -> str:
         seconds += float(match[1]) * _GO_UNIT[match[2]]
         position = match.end()
     if position != len(value):
-        raise BuldozError(f"invalid duration {value!r} (Go style like '30m', '1h30m', or ISO 8601)")
+        raise BuldozError(f"invalid duration {value!r} (Go style like '30m', '1h30m', or ISO 8601)", code="fe.invalid_option")
     whole = round(seconds)
     if whole <= 0:
-        raise BuldozError(f"duration {value!r} rounds to 0 seconds")
+        raise BuldozError(f"duration {value!r} rounds to 0 seconds", code="fe.invalid_option")
     hours, rest = divmod(whole, 3600)
     minutes, secs = divmod(rest, 60)
     return "PT" + (f"{hours}H" if hours else "") + (f"{minutes}M" if minutes else "") + (f"{secs}S" if secs else "")

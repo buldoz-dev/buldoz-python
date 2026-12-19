@@ -23,7 +23,7 @@ __all__ = ["Config", "ConfigMissingError", "get_project", "get_stack"]
 
 
 class ConfigMissingError(BuldozError):
-    pass
+    default_code = "fe.config_missing"
 
 
 def _hello() -> dict[str, Any]:
@@ -59,7 +59,7 @@ class Config:
         found, value = self._raw(key)
         if found and isinstance(value, dict) and set(value) == {"secret"}:
             raise BuldozError(f"config {self._full(key)!r} is a secret: use require_secret()/get_secret()",
-                              _origin())
+                              _origin(), code="fe.config_type")
         return found, value
 
     # ------------------------------------------------------------------ getters
@@ -85,7 +85,7 @@ class Config:
         try:
             return convert(value)
         except (TypeError, ValueError):
-            raise BuldozError(f"configuration {self._full(key)!r} is not {kind}: {value!r}", _origin()) from None
+            raise BuldozError(f"configuration {self._full(key)!r} is not {kind}: {value!r}", _origin(), code="fe.config_type") from None
 
     def get_int(self, key: str, default: int | None = None) -> int | None:
         return self._typed(key, False, default, int, "an integer")
@@ -119,7 +119,7 @@ class Config:
             return None
         if not (isinstance(value, dict) and isinstance(value.get("secret"), str)):
             raise BuldozError(f"config {self._full(key)!r} is not a secret ref: write it "
-                              f"{{ secret = \"ssm:/…\" }} in buldoz.toml", _origin())
+                              f"{{ secret = \"ssm:/…\" }} in buldoz.toml", _origin(), code="fe.config_type")
         from .output import secret_ref
 
         return secret_ref(value["secret"])

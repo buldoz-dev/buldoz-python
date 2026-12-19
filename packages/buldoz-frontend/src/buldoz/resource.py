@@ -38,12 +38,12 @@ def address_segment(name: Any, key: Any, origin: dict[str, Any]) -> str:
         raise BuldozError(
             f"invalid resource name {name!r}: use letters, digits, '_', '.', '-' and start with a letter or digit "
             "(12 § A2; names are never rewritten)",
-            origin,
+            origin, code="fe.invalid_name",
         )
     if key is None:
         return name
     if not isinstance(key, str) or not _KEY.match(key):
-        raise BuldozError(f"invalid key {key!r}: allowed characters are letters, digits and _.@+=- (01)", origin)
+        raise BuldozError(f"invalid key {key!r}: allowed characters are letters, digits and _.@+=- (01)", origin, code="fe.invalid_name")
     return f"{name}:{key}"
 
 
@@ -51,7 +51,7 @@ def _check_no_token(value: Any, what: str, origin: dict[str, Any]) -> None:
     from .output import END, START
 
     if isinstance(value, Output) or (isinstance(value, str) and (START in value or END in value)):
-        raise BuldozError(f"{what} cannot depend on a value known only at apply (12 § A3)", origin)
+        raise BuldozError(f"{what} cannot depend on a value known only at apply (12 § A3)", origin, code="fe.unknown_in_name")
 
 
 # ============================================================================ providers
@@ -70,7 +70,7 @@ class Provider:
             raise BuldozError(
                 f"{self.ns}.Provider({arg}=…): credentials are not part of the program; configure them per "
                 "phase in buldoz.toml (10, 12 § B6)",
-                origin,
+                origin, code="fe.unsupported",
             )
         default_tags = config.pop("default_tags", None) or {}
         if isinstance(default_tags, Mapping) and set(default_tags) == {"tags"}:
@@ -79,7 +79,7 @@ class Provider:
         if allowed is not None:
             if not isinstance(allowed, (list, tuple)) or len(allowed) != 1:
                 raise BuldozError(
-                    "allowed_account_ids must name exactly one account (it becomes the backend's account)", origin
+                    "allowed_account_ids must name exactly one account (it becomes the backend's account)", origin, code="fe.invalid_option"
                 )
             config.setdefault("account", allowed[0])
         for key, value in config.items():
@@ -91,7 +91,7 @@ class Provider:
         self.origin = origin
         state = program()
         if self.backend_id in state.providers:
-            raise BuldozError(f"provider {self.backend_id} is declared twice", origin)
+            raise BuldozError(f"provider {self.backend_id} is declared twice", origin, code="fe.duplicate_provider")
         state.providers[self.backend_id] = self
         arm()
 
@@ -126,12 +126,12 @@ def _default_provider(ns: str, origin: dict[str, Any]) -> Provider:
     if not declared:
         raise BuldozError(
             f"no {ns} provider: declare {ns}.Provider(...) or set config keys {ns}:region/{ns}:account (12 § B6)",
-            origin,
+            origin, code="fe.no_provider",
         )
     raise BuldozError(
         f"several {ns} providers ({', '.join(sorted(p.backend_id for p in declared))}) and no default "
         f"({ns}:region / {ns}:account): pass opts=ResourceOptions(provider=…) (12 § B6)",
-        origin,
+        origin, code="fe.ambiguous_provider",
     )
 
 
@@ -226,7 +226,7 @@ class _TypeInfo:
                     candidates = [n for p, n in self.names.items()
                                   if p.startswith(self.pointer(path) + "/") and "/" not in p[len(self.pointer(path)) + 1:]]
                     raise BuldozError(f"{self.type_name}: no property {dotted!r} (at {part!r})"
-                                      + did_you_mean(part, candidates), origin)
+                                      + did_you_mean(part, candidates), origin, code="fe.unknown_property")
             path.append(name)
         return path
 
@@ -305,7 +305,7 @@ def _check_property_names(info: _TypeInfo, given: Mapping[str, Any], origin: Any
     description = info.entry.get("description")
     if unexplained and isinstance(description, str) and description and description != info.type_name:
         message += f"\n  type notes: {description}"
-    raise BuldozError(message, origin)
+    raise BuldozError(message, origin, code="fe.unknown_property")
 
 
 def _check_derived_identity(info: _TypeInfo, properties: Mapping[str, Any], origin: Any) -> None:
@@ -322,7 +322,7 @@ def _check_derived_identity(info: _TypeInfo, properties: Mapping[str, Any], orig
             continue
         raise BuldozError(
             f"{info.type_name}: set {info.names.get('/' + name, name)!r}: the identifier is derived from it and the "
-            "registry declares no autoname for it (e.g. a name built from buldoz.get_stack())", origin)
+            "registry declares no autoname for it (e.g. a name built from buldoz.get_stack())", origin, code="fe.missing_required")
 
 
 def _json_text_as_structure(info: _TypeInfo, name: str, value: Any) -> Any:
@@ -427,21 +427,21 @@ def _check_literal(info: _TypeInfo, schema: dict[str, Any], value: Any, path: li
                     "take the structure; a JSON text is only decoded when it is a literal or built with .apply())")
         elif expected == "array" and not isinstance(value, (list, str, Mapping)):
             hint = f": wrap it in a list ([{where.rsplit('.', 1)[-1]}])"
-        raise BuldozError(f"{info.type_name}: {where} must be {expected}, got {type(value).__name__}{hint}", origin)
+        raise BuldozError(f"{info.type_name}: {where} must be {expected}, got {type(value).__name__}{hint}", origin, code="fe.invalid_value")
     if "enum" in schema and value not in schema["enum"]:
-        raise BuldozError(f"{info.type_name}: {where} must be one of {schema['enum']}, got {value!r}", origin)
+        raise BuldozError(f"{info.type_name}: {where} must be one of {schema['enum']}, got {value!r}", origin, code="fe.invalid_value")
     if isinstance(value, str) and not (START in value or END in value):
         if "pattern" in schema and _pattern_matches(schema["pattern"], value) is False:
-            raise BuldozError(f"{info.type_name}: {where} {value!r} does not match {schema['pattern']}", origin)
+            raise BuldozError(f"{info.type_name}: {where} {value!r} does not match {schema['pattern']}", origin, code="fe.invalid_value")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
-            raise BuldozError(f"{info.type_name}: {where} is longer than {schema['maxLength']}", origin)
+            raise BuldozError(f"{info.type_name}: {where} is longer than {schema['maxLength']}", origin, code="fe.invalid_value")
         if "minLength" in schema and len(value) < schema["minLength"]:
-            raise BuldozError(f"{info.type_name}: {where} is shorter than {schema['minLength']}", origin)
+            raise BuldozError(f"{info.type_name}: {where} is shorter than {schema['minLength']}", origin, code="fe.invalid_value")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "maximum" in schema and value > schema["maximum"]:
-            raise BuldozError(f"{info.type_name}: {where} must be <= {schema['maximum']}", origin)
+            raise BuldozError(f"{info.type_name}: {where} must be <= {schema['maximum']}", origin, code="fe.invalid_value")
         if "minimum" in schema and value < schema["minimum"]:
-            raise BuldozError(f"{info.type_name}: {where} must be >= {schema['minimum']}", origin)
+            raise BuldozError(f"{info.type_name}: {where} must be >= {schema['minimum']}", origin, code="fe.invalid_value")
 
 
 def _convert(info: _TypeInfo, value: Any, path: list[Any], origin: Any) -> Any:
@@ -463,7 +463,7 @@ def _convert(info: _TypeInfo, value: Any, path: list[Any], origin: Any) -> Any:
                     raise BuldozError(
                         f"{info.type_name}: unknown key {key!r} in {info.display(path)}"
                         + did_you_mean(key, candidates),
-                        origin,
+                        origin, code="fe.unknown_property",
                     )
                 name = key
             out[name] = _convert(info, item, [*path, name], origin)
@@ -471,7 +471,7 @@ def _convert(info: _TypeInfo, value: Any, path: list[Any], origin: Any) -> Any:
             if required not in out:
                 raise BuldozError(
                     f"{info.type_name}: missing {info.display([*path, required]).rsplit('.', 1)[-1]!r} "
-                    f"in {info.display(path)}", origin
+                    f"in {info.display(path)}", origin, code="fe.missing_required"
                 )
         return out
     if isinstance(value, list):
@@ -504,7 +504,7 @@ class Resource:
         _check_no_token(resource_name, "a resource name", origin)
         _check_no_token(key, "a key", origin)
         if opts is not None and not isinstance(opts, ResourceOptions):
-            raise BuldozError("opts must be a ResourceOptions", origin)
+            raise BuldozError("opts must be a ResourceOptions", origin, code="fe.invalid_option")
         opts = opts or ResourceOptions()
 
         from .components import components_of, inherited_options, parent_of, providers_of
@@ -519,7 +519,7 @@ class Resource:
             origin = {**origin, "components": chain}
         address = f"{prefix}/{segment}" if prefix else segment
         if len(address) > 256:
-            raise BuldozError(f"address {address!r} is longer than 256 characters", origin)
+            raise BuldozError(f"address {address!r} is longer than 256 characters", origin, code="fe.invalid_name")
         if address in state.resources:
             first_resource = state.resources[address]
             first = first_resource._origin
@@ -532,7 +532,7 @@ class Resource:
                 hint = f"; an address does not include the type (unlike a Pulumi URN): name this one e.g. {suggestion!r}"
             raise BuldozError(
                 f"address {address!r} is declared twice (first at {first.get('file')}:{first.get('line')}, "
-                f"{first_resource._info.type_name}){hint}", origin
+                f"{first_resource._info.type_name}){hint}", origin, code="fe.duplicate_address"
             )
         self._name, self._key, self._address, self._origin = resource_name, key, address, origin
 
@@ -548,7 +548,7 @@ class Resource:
         if provider is None:
             provider = providers_of(parent).get(info.ns) or _default_provider(info.ns, origin)
         if not isinstance(provider, Provider) or provider.ns != info.ns:
-            raise BuldozError(f"provider of {info.type_name} must be a {info.ns}.Provider", origin)
+            raise BuldozError(f"provider of {info.type_name} must be a {info.ns}.Provider", origin, code="fe.wrong_provider")
 
         properties: dict[str, Any] = {}
         sensitive_paths: list[list[Any]] = []
@@ -559,7 +559,7 @@ class Resource:
             if name is None:
                 name = snake  # a registry name (checked above)
             if (name,) in info.read_only:
-                raise BuldozError(f"{info.type_name}.{snake} is read-only (assigned by the provider)", origin)
+                raise BuldozError(f"{info.type_name}.{snake} is read-only (assigned by the provider)", origin, code="fe.read_only")
             if name == info.tag_property:
                 tags = value
                 continue
@@ -581,7 +581,7 @@ class Resource:
                     tag_paths = [[info.tag_property, p[1]] for p, _ in tag_marks]
                 sensitive_paths += [info.mark_path(p) for p in tag_paths]
         elif tags is not None:
-            raise BuldozError(f"{info.type_name} has no tags", origin)
+            raise BuldozError(f"{info.type_name} has no tags", origin, code="fe.unknown_property")
 
         for pointer, meta in info.meta.items():  # 12 § A5: omitted naming property → autoname
             if "autoname" in meta and pointer.count("/") == 1 and pointer[1:] not in properties:
@@ -592,7 +592,7 @@ class Resource:
             if required not in properties and f"/{required}" not in _autonamed(info):
                 raise BuldozError(
                     f"{info.type_name}: missing required property {info.names.get('/' + required, required)!r}",
-                    origin,
+                    origin, code="fe.missing_required",
                 )
 
         node: dict[str, Any] = {
@@ -724,7 +724,7 @@ def autoname_value(name: str, spec: Mapping[str, Any], origin: Any) -> dict[str,
         raise BuldozError(
             f"cannot autoname from {name!r}: nothing left after sanitizing to {spec['charset']} "
             f"(max {spec['max_len']}); set the name explicitly",
-            origin,
+            origin, code="fe.invalid_name",
         )
     return {"$t": "autoname", "prefix": prefix, "suffix_len": suffix_len}
 
@@ -753,17 +753,17 @@ def _merge_tags(defaults: Mapping[str, Any], given: Any, origin: Any, marks: Mar
     elif isinstance(given, list):
         for item in given:
             if not isinstance(item, Mapping):
-                raise BuldozError("tags must be a mapping or a list of {key, value}", origin)
+                raise BuldozError("tags must be a mapping or a list of {key, value}", origin, code="fe.invalid_value")
             k = item.get("key", item.get("Key"))
             v = item.get("value", item.get("Value"))
             tags[k] = v
     elif given is not None:
-        raise BuldozError("tags must be a mapping", origin)
+        raise BuldozError("tags must be a mapping", origin, code="fe.invalid_value")
     for k in tags:
         _check_no_token(k, "a tag key", origin)
         if not isinstance(k, str) or k.startswith(("buldoz:", "buldoz-")):
             raise BuldozError(
-                f"tag key {k!r}: buldoz: / buldoz- tags are ownership markers managed by the engine (03)", origin
+                f"tag key {k!r}: buldoz: / buldoz- tags are ownership markers managed by the engine (03)", origin, code="fe.ownership_tag"
             )
     return {k: to_ir(v, ("Tags", k), marks) for k, v in tags.items()}
 
@@ -784,14 +784,14 @@ def _lifecycle(info: _TypeInfo, opts: ResourceOptions, origin: Any) -> dict[str,
         if any(literal for _, literal in marks):
             # lifecycle values have no sensitive_paths: the plaintext would sit unmarked in the IR (15)
             raise BuldozError("replacement_trigger holds a sensitive value: use a secret_ref(...), a resource "
-                              "attribute, or nonsensitive(...) of a digest of it", origin)
+                              "attribute, or nonsensitive(...) of a digest of it", origin, code="fe.sensitive_literal")
     if opts.delete_before_replace:
         out["create_before_destroy"] = False
     if opts.depends_on:
         addresses = []
         for dep in opts.depends_on:
             if not isinstance(dep, Resource):
-                raise BuldozError("depends_on takes resources", origin)
+                raise BuldozError("depends_on takes resources", origin, code="fe.invalid_option")
             addresses.append(dep.address)
         out["depends_on"] = sorted(set(addresses))
     if opts.custom_timeouts is not None:
@@ -811,7 +811,7 @@ def _aliases(aliases: list[Any], name: str, key: str | None, prefix: str, origin
             out.append({"address": alias})
             continue
         if not isinstance(alias, Alias):
-            raise BuldozError("aliases take Alias(...) or address strings", origin)
+            raise BuldozError("aliases take Alias(...) or address strings", origin, code="fe.invalid_option")
         alias_prefix = _prefix_of(alias.parent) if alias.parent is not None else prefix
         segment = address_segment(alias.name or name, alias.key if alias.key is not None else key, origin)
         entry = {"address": f"{alias_prefix}/{segment}" if alias_prefix else segment}
@@ -843,7 +843,7 @@ def _adopt(info: _TypeInfo, import_: Any, origin: Any) -> dict[str, Any]:
     extra: dict[str, Any] = {}
     if isinstance(import_, Adopt):
         if import_.if_missing not in ("fail", "create"):
-            raise BuldozError(f"Adopt(if_missing={import_.if_missing!r}): use 'fail' or 'create'", origin)
+            raise BuldozError(f"Adopt(if_missing={import_.if_missing!r}): use 'fail' or 'create'", origin, code="fe.invalid_option")
         if import_.if_missing != "fail":
             extra["if_missing"] = import_.if_missing
         if import_.takeover:
@@ -855,7 +855,7 @@ def _adopt(info: _TypeInfo, import_: Any, origin: Any) -> dict[str, Any]:
         identifier = {info.primary[0]: import_}
     else:
         raise BuldozError(
-            f"{info.type_name} has a composite identifier {info.primary}: pass import_ as a dict", origin
+            f"{info.type_name} has a composite identifier {info.primary}: pass import_ as a dict", origin, code="fe.invalid_option"
         )
     _check_no_token(identifier, "import_", origin)
     return {"identifier": identifier, **extra}

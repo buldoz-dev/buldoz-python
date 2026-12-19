@@ -219,7 +219,7 @@ def _trace(fn: Any, inputs: Any, combined: bool, sensitive: bool, origin: Any) -
         raise BuldozError(
             f"apply(): the function failed on a value unknown at synth ({type(exc).__name__}: {exc}); "
             f"it inspects the value instead of only building text or structure — {HINT}",
-            origin,
+            origin, code="fe.apply_inspected",
         ) from None
     if isinstance(result, str) and "\\ue000bdz:" in result:
         # json.dumps(...) with its default ensure_ascii escaped the tokens (the
@@ -232,13 +232,13 @@ def _trace(fn: Any, inputs: Any, combined: bool, sensitive: bool, origin: Any) -
     try:
         ir = to_ir(result, ("apply",), marks)  # splits tokens; a damaged token raises here
     except BuldozError as exc:
-        raise BuldozError(f"apply(): {exc} — {HINT}", origin) from None
+        raise BuldozError(f"apply(): {exc} — {HINT}", origin, code="fe.apply_inspected") from None
     for output in unknown:  # every unknown input must reach the result intact
         if not all(_contains(ir, piece) for piece in _pieces(output._value)):
             raise BuldozError(
                 "apply(): the function inspected a value unknown at synth (its result does not carry it "
                 f"intact: compared, measured, parsed or dropped) — {HINT}",
-                origin,
+                origin, code="fe.apply_inspected",
             )
     sensitive = sensitive or bool(marks)  # a token of a sensitive value the function captured
     secret_text = secret_text or any(literal for _, literal in marks)

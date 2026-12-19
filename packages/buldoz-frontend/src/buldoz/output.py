@@ -129,7 +129,7 @@ class Output[T]:
         try:
             text = json.dumps(obj, default=default, **options)
         except (TypeError, ValueError) as exc:
-            raise BuldozError(f"Output.json_dumps: {exc}", _origin()) from None
+            raise BuldozError(f"Output.json_dumps: {exc}", _origin(), code="fe.invalid_value") from None
         return Output._from_text(_encode_json_tokens(text, whole, options))
 
     @staticmethod
@@ -137,7 +137,7 @@ class Output[T]:
         """Combine values: ``Output.all(a, b).apply(lambda args: …)`` (a list) or
         ``Output.all(a=x, b=y).apply(lambda d: …)`` (a dict), as in Pulumi."""
         if outputs and named:
-            raise BuldozError("Output.all takes positional or keyword values, not both")
+            raise BuldozError("Output.all takes positional or keyword values, not both", code="fe.invalid_option")
         inputs: Any = dict(named) if named else list(outputs)
         values = inputs.values() if isinstance(inputs, dict) else inputs
         known = all(not isinstance(v, Output) or v._known for v in values)
@@ -176,7 +176,7 @@ class Output[T]:
         value = self._value
         if isinstance(value, dict) and value.get("$t") == "ref":
             return Output({**value, "path": [*value["path"], key]}, known=False, sensitive=self._sensitive)
-        raise BuldozError("only resource attributes can be indexed at synth; use cel() for computed values")
+        raise BuldozError("only resource attributes can be indexed at synth; use cel() for computed values", code="fe.unknown_at_synth")
 
     def __getattr__(self, name: str) -> Output[Any]:
         if name.startswith("_"):
@@ -269,7 +269,7 @@ class Output[T]:
     def _token(self) -> str:
         if not self._known and self._inputs is not None:
             raise BuldozError("Output.all(...) cannot be turned into a string: combine the values with "
-                              ".apply(...) (12 § A4)", _origin())
+                              ".apply(...) (12 § A4)", _origin(), code="fe.not_a_string")
         state = program()
         index = len(state.tokens)
         state.tokens.append(self)
@@ -356,7 +356,7 @@ def _text(value: Any) -> str:
     try:
         return json.dumps(value)
     except (TypeError, ValueError):
-        raise BuldozError(f"cannot use a {type(value).__name__} in a string", _origin()) from None
+        raise BuldozError(f"cannot use a {type(value).__name__} in a string", _origin(), code="fe.not_a_string") from None
 
 
 def _is_tagged(ir: Any) -> bool:
@@ -379,7 +379,7 @@ def _not_a_string(ir: Any) -> BuldozError:
     return BuldozError(
         f"{_describe(ir) if _is_tagged(ir) else 'a structure'} cannot be part of a string: only text and single "
         "values can be concatenated; build structures with .apply(...) (12 § A4)",
-        _origin(),
+        _origin(), code="fe.not_a_string",
     )
 
 
@@ -494,7 +494,7 @@ def _mangled(path: tuple) -> BuldozError:
     where = "/" + "/".join(str(p) for p in path) if path else "a value"
     return BuldozError(
         f"mangled token in {where}: an Output was converted to a string and then altered "
-        "(upper/lower/slicing/encoding). Use cel() for computed values (12 § A3)"
+        "(upper/lower/slicing/encoding). Use cel() for computed values (12 § A3)", code="fe.mangled_token"
     )
 
 
@@ -557,7 +557,7 @@ def _json_encoded(source: Output, whole: bool, options: dict[str, Any]) -> Outpu
         value = to_ir(source)  # nested Outputs of a known structure: refuse below if any is unknown
         if _has_tag(value):
             raise BuldozError("Output.json_dumps: a known structure holding values unknown at synth; pass the "
-                              "unknown values directly in the object", _origin())
+                              "unknown values directly in the object", _origin(), code="fe.not_a_string")
         encoded = json.dumps(value, **options)
         return Output(encoded if whole else encoded[1:-1] if isinstance(value, str) else encoded,
                       known=True, sensitive=_any_sensitive(source))
@@ -633,10 +633,10 @@ def to_ir(value: Any, path: tuple = (), marks: Marks | None = None) -> Any:
         out = {}
         for key, item in value.items():
             if not isinstance(key, str):
-                raise BuldozError(f"map keys must be strings, got {key!r} at /{'/'.join(map(str, path))}")
+                raise BuldozError(f"map keys must be strings, got {key!r} at /{'/'.join(map(str, path))}", code="fe.invalid_value")
             if START in key or END in key or _BARE_RE.search(key):
                 raise BuldozError(
-                    "a value known only at apply cannot be a map key (12 § A3)", _origin()
+                    "a value known only at apply cannot be a map key (12 § A3)", _origin(), code="fe.token_in_map_key"
                 )
             out[key] = to_ir(item, (*path, key), marks)
         if "$t" in out:
@@ -647,9 +647,9 @@ def to_ir(value: Any, path: tuple = (), marks: Marks | None = None) -> Any:
     if isinstance(value, (set, frozenset)):
         raise BuldozError(
             f"unordered collection at /{'/'.join(map(str, path))}: use a list (sorted) — set iteration order "
-            "is not deterministic (12 § B10)"
+            "is not deterministic (12 § B10)", code="fe.unordered_collection"
         )
-    raise BuldozError(f"cannot use a {type(value).__name__} as a property value")
+    raise BuldozError(f"cannot use a {type(value).__name__} as a property value", code="fe.invalid_value")
 
 
 def _strip_private(value: Any) -> Any:

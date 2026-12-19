@@ -175,6 +175,7 @@ def test_rejected_emit_is_logged_with_origin_and_exits_1(tmp_path):
     [log] = run.params("log")
     assert log["level"] == "error" and "InvalidIR" in log["message"]
     assert log["origin"] == {"file": "main.py", "line": 3}
+    assert log["code"] == "InvalidIR"  # an engine error keeps its 06 code (12 § A7)
 
 
 def test_user_exception_logs_innermost_user_frame(tmp_path):
@@ -190,6 +191,7 @@ def test_user_exception_logs_innermost_user_frame(tmp_path):
     [log] = run.params("log")
     assert log["level"] == "error" and "ValueError: bad cidr" in log["message"]
     assert log["origin"] == {"file": "helper.py", "line": 3}
+    assert "code" not in log  # an error the front-end did not diagnose has no code (12 § A7)
     assert "emit" not in run.methods()
 
 
@@ -203,6 +205,7 @@ def test_a_buldoz_error_is_one_line_with_its_source(tmp_path):
         "main.py:3: export name 'bucketName' must match [a-z][a-z0-9_]{0,63} (01); did you mean 'bucket_name'?",
         "    buldoz.export('bucketName', 1)"]
     assert log["origin"] == {"file": "main.py", "line": 3}
+    assert log["code"] == "fe.invalid_export"  # the language-neutral code (12 § A7)
 
 
 def test_other_errors_keep_the_program_frames_only(tmp_path):

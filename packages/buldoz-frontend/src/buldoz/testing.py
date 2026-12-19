@@ -9,6 +9,13 @@ No engine, no sandbox, no network: lookups are answered from the given lock
 file only (a miss raises ``RpcError("LockMiss")``), ``known`` values and other
 stacks' values come from the arguments, autonames stay unresolved. The IR is
 validated (shape + graph, 01) and returned as a dict.
+
+``answers`` takes the engine's language-neutral answer lists instead (the
+format of the front-end conformance cases, 12 § A8): ``{"known": [{"params":
+{"address", "path"}, "result": {"value"} | {"unknown"}}], "stack_read":
+[{"params", "result": {"value"} | {"handle"}}]}``, matched like the engine's
+``StaticResolver`` (``known`` on address and path, ``stack_read`` on the whole
+params).
 """
 
 from __future__ import annotations
@@ -28,8 +35,9 @@ __all__ = ["synth"]
 
 class _InProcessChannel:
     def __init__(self, *, hello: dict[str, Any], lock: dict[str, Any], known: dict[str, Any],
-                 stacks: dict[str, Any]):
+                 stacks: dict[str, Any], answers: dict[str, Any] | None = None):
         self.hello, self.lock, self.known, self.stacks = hello, lock, known, stacks
+        self.answers = answers or {}
         self.ir: dict[str, Any] | None = None
 
     def request(self, method: str, params: dict[str, Any]) -> Any:
@@ -63,10 +71,19 @@ class _InProcessChannel:
 
     def _known(self, params: dict[str, Any]) -> dict[str, Any]:
         address = params.get("address") or params.get("node", {}).get("address")
+        for item in self.answers.get("known", []):
+            want = item.get("params", {})
+            if want.get("address") == address and list(want.get("path", [])) == list(params.get("path", [])):
+                return dict(item["result"])
         key = f"{address}#{'.'.join(map(str, params.get('path', [])))}"
         return {"value": self.known[key]} if key in self.known else {"unknown": "not given to testing.synth"}
 
     def _stack_read(self, params: dict[str, Any]) -> dict[str, Any]:
+        if "stack_read" in self.answers:
+            for item in self.answers["stack_read"]:
+                if item.get("params") == params:
+                    return dict(item["result"])
+            raise runtime.RpcError("LookupFailed", f"no stack_read answer for {params}")
         stack = self.stacks.get(params["stack"], {})
         if "export" in params:
             values = stack.get("exports", {})
@@ -101,20 +118,27 @@ def synth(
     lock: str | os.PathLike[str] | None = None,
     known: dict[str, Any] | None = None,
     stacks: dict[str, Any] | None = None,
+    answers: dict[str, Any] | None = None,
+    previous_stacks: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run ``entry`` in this process and return its IR (see module docstring).
 
     ``known`` maps ``"<address>#<dotted path>"`` to values known at plan (6c);
-    ``stacks`` maps a stack name to ``{"exports": {...}, "resources": {...}}``."""
+    ``stacks`` maps a stack name to ``{"exports": {...}, "resources": {...}}``;
+    ``answers``: the engine's answer lists (module docstring); ``previous_stacks``:
+    hello's ``previous_stacks`` (a stack rename, 14)."""
     entry_path = Path(entry).resolve()
     root = str(entry_path.parent)
     hello: dict[str, Any] = {"stack": stack, "project": project, "backends": {}, "config": dict(config or {}),
                              "mode": "strict", "synth_version": runtime.SYNTH_VERSION, "registries": {}}
+    if previous_stacks:
+        hello["previous_stacks"] = list(previous_stacks)
     for ns, path in (registries or {}).items():
         manifest = json.loads((Path(path) / "manifest.json").read_text("utf-8"))
         hello["registries"][ns] = {"root": manifest["root"], "path": str(Path(path).resolve())}
     lock_data = json.loads(Path(lock).read_text("utf-8")) if lock else {"entries": {}}
-    channel = _InProcessChannel(hello=hello, lock=lock_data, known=known or {}, stacks=stacks or {})
+    channel = _InProcessChannel(hello=hello, lock=lock_data, known=known or {}, stacks=stacks or {},
+                                answers=answers)
 
     saved_state = dict(runtime._state)  # noqa: SLF001 - same package
     saved_path, saved_argv = list(sys.path), list(sys.argv)

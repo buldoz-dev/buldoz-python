@@ -139,7 +139,7 @@ class _Unsupported:
         from ._program import BuldozError
         from .origin import capture
 
-        raise BuldozError(f"buldoz.{self._name} does not exist (a Pulumi name): {self._hint}", capture()[0])
+        raise BuldozError(f"buldoz.{self._name} does not exist (a Pulumi name): {self._hint}", capture()[0], code="fe.unsupported")
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self._fail()
