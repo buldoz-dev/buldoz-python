@@ -66,6 +66,24 @@ as a plain Terraform tool would use it. The driver then also implements
 ``PlainDriver``. ``PlainKit(..., encoding="msgpack")`` sends cty msgpack
 values like Terraform does (real cty unknowns in plans); the default
 ``"json"`` uses plain JSON values (unknowns listed in ``planned_private``).
+``PlainKit(..., protocol=5)`` drives a tfplugin5 provider through
+``tfplugin5.V5Channel`` (most Terraform providers serve protocol 5 only).
+
+What the plain checks assume holds for any Terraform provider, not only for
+a buldoz.v1 provider's tfplugin6 surface (found driving hashicorp/aws,
+buldoz-aws tf-aws step 6): identity schemas are optional (tfplugin 5.10), so
+``plain_check_schema`` requires one for the driver's sample types, and for
+every type unless the driver sets ``identity_schemas = "samples"``; a
+provider whose configuration attributes are all optional accepts any
+configuration, so the refusal step of ``plain_check_configure`` sends the
+driver's ``invalid_provider_config()`` and is skipped without the hook; an
+identity's attributes need not be resource attributes (``account_id``), so
+``plain_check_lifecycle`` takes it from the create's ``new_identity``; an
+importer may answer the identity alone (SDKv2 passthrough), so the import is
+compared after the ``ReadResource`` Terraform sends next; a list schema need
+not have ``tags``, so the list step uses the driver's ``list_config(type_name,
+tags)`` (the object looked for among what it lists) and is skipped when the
+list schema has no ``tags`` and the driver no hook.
 """
 
 from __future__ import annotations
@@ -305,6 +323,20 @@ class PlainDriver(Driver, Protocol):
     def identity_data_source(self) -> str:
         """The curated identity data source (05 § Operation mapping: whoami fallback)."""
         ...
+
+    # optional ``identity_schemas: str``: ``"all"`` (default) — every resource type
+    # has an identity schema (a buldoz.v1 provider's tfplugin6 surface promises it);
+    # ``"samples"`` — only the driver's sample types are required to (identity
+    # schemas are optional in tfplugin 5.10: hashicorp/aws has 594 of 1,775).
+    # optional ``invalid_provider_config() -> dict``: a provider configuration the
+    # provider must refuse (``plain_check_configure``); without the hook the
+    # refusal is not checked (a provider whose attributes are all optional, the
+    # rest from the environment, accepts every configuration).
+    # optional ``list_config(type_name, tags) -> dict``: the ``ListResource``
+    # configuration listing objects that carry ``tags`` — or more: the kit looks
+    # for its object among them (hashicorp/aws lists take ``region``, no tag
+    # filter). Default: ``{"tags": tags}`` when the list schema has ``tags``,
+    # else no list step.
 
 
 class Kit(_Throttling):
@@ -810,9 +842,15 @@ class PlainKit(_Throttling):
     """Drives the tfplugin6 surface like a plain Terraform tool, in JSON or
     msgpack ``DynamicValue``s (throttled and transient answers asked again, as the engine does)."""
 
-    def __init__(self, channel: Any, driver: PlainDriver, encoding: str = "json"):
+    def __init__(self, channel: Any, driver: PlainDriver, encoding: str = "json", protocol: int = 6):
         if encoding not in ("json", "msgpack"):
             raise ValueError(f"encoding must be json or msgpack, not {encoding!r}")
+        if protocol not in (5, 6):
+            raise ValueError(f"protocol must be 5 or 6, not {protocol!r}")
+        if protocol == 5:  # the provider speaks tfplugin5: messages converted by field name
+            from .tfplugin5 import V5Channel
+
+            channel = V5Channel(channel)
         # ApplyResourceChange is not asked again: tfplugin6 has no client token, and a
         # create throttled (or transient) after it succeeded (its read-back) would
         # create a second object
@@ -823,6 +861,7 @@ class PlainKit(_Throttling):
         self._schema: Any = None
         self._identity_schemas: Any = None
         self._made: list[tuple[str, dict[str, Any]]] = []  # (tf type, state) of what is to delete
+        self.last_identity: Any = None  # the identity the last create answered (``new_identity``), if any
 
     # -- values ------------------------------------------------------------------
 
@@ -948,11 +987,18 @@ class PlainKit(_Throttling):
         _no_errors(applied.diagnostics, f"apply create {tf_type}")
         state = self.value(applied.new_state, "resource", tf_type)
         require(isinstance(state, dict), f"apply create {tf_type}: no new state")
+        self.last_identity = _identity_of(self, applied.new_identity, tf_type) \
+            if applied.HasField("new_identity") else None
         return sample, tf_type, config, state
 
-    def read(self, tf_type: str, state: dict) -> Any:
-        response = self.stub.ReadResource(tf.ReadResource.Request(
-            type_name=tf_type, current_state=self.dv(state, "resource", tf_type)))
+    def read(self, tf_type: str, state: dict, private: bytes = b"", identity: Any = None) -> Any:
+        """``ReadResource`` of ``state`` (with its ``private`` and identity, as
+        Terraform sends them after an import)."""
+        request = tf.ReadResource.Request(type_name=tf_type, current_state=self.dv(state, "resource", tf_type),
+                                          private=private)
+        if identity is not None:
+            request.current_identity.CopyFrom(identity)
+        response = self.stub.ReadResource(request)
         _no_errors(response.diagnostics, f"read {tf_type}")
         return self.value(response.new_state, "resource", tf_type)
 
@@ -981,7 +1027,10 @@ def plain_check_schema(kit: PlainKit) -> None:
     for name in resources:
         require(name in schema.resource_schemas, f"metadata lists {name} without a schema")
     identities = kit.stub.GetResourceIdentitySchemas(tf.GetResourceIdentitySchemas.Request()).identity_schemas
-    for name in resources:
+    scope = getattr(kit.driver, "identity_schemas", "all")
+    require(scope in ("all", "samples"), f"driver identity_schemas = {scope!r}: all or samples")
+    samples = {kit.driver.tf_type(sample.type) for sample in kit.driver.samples().values()}
+    for name in resources if scope == "all" else sorted(samples):
         require(name in identities and identities[name].identity_attributes, f"{name}: no identity schema")
     for listed in metadata.list_resources:
         require(listed.type_name in schema.list_resource_schemas, f"list resource {listed.type_name} has no schema")
@@ -994,12 +1043,12 @@ def plain_check_configure(kit: PlainKit) -> None:
     good = kit.driver.provider_config()
     _no_errors(kit.stub.ValidateProviderConfig(tf.ValidateProviderConfig.Request(
         config=kit.dv(good, "provider"))).diagnostics, "validate provider config")
-    if kit.encoding == "msgpack":  # an undeclared attribute cannot even be encoded: send nulls instead
-        bad_config = kit.dv(dict.fromkeys(kit.type_of("provider").attrs), "provider")
-    else:
-        bad_config = kit.dv({"nonsense": 1}, "provider")
-    bad = kit.stub.ValidateProviderConfig(tf.ValidateProviderConfig.Request(config=bad_config))
-    require(_errors(bad.diagnostics), "an invalid provider config must be refused")
+    invalid = getattr(kit.driver, "invalid_provider_config", None)
+    if invalid is not None:  # without the hook: nothing a provider must refuse is known (module docstring)
+        bad_config = invalid()
+        bad = kit.stub.ValidateProviderConfig(tf.ValidateProviderConfig.Request(config=kit.dv(bad_config,
+                                                                                             "provider")))
+        require(_errors(bad.diagnostics), f"an invalid provider config must be refused: {bad_config!r}")
     kit.configure()
 
 
@@ -1011,6 +1060,19 @@ def _same_value(driver: Any, type_name: str, name: str, got: Any, want: Any) -> 
     return bool(same is not None and same(type_name, name, got, want))
 
 
+def _list_config(kit: PlainKit, type_name: str, tf_type: str, tags: dict[str, str]) -> dict[str, Any] | None:
+    """The list step's configuration: the driver's ``list_config``, else a
+    ``tags`` filter when the list schema has one; None: no list step."""
+    if tf_type not in kit.schema.list_resource_schemas:
+        return None
+    hook = getattr(kit.driver, "list_config", None)
+    if hook is not None:
+        return hook(type_name, dict(tags))
+    if "tags" not in cty.block_type(kit.schema.list_resource_schemas[tf_type].block).attrs:
+        return None
+    return {"tags": dict(tags)}
+
+
 @_cleaning
 def plain_check_lifecycle(kit: PlainKit) -> None:
     """create → read → no-op plan → update → replace plan → import → list → delete."""
@@ -1020,7 +1082,12 @@ def plain_check_lifecycle(kit: PlainKit) -> None:
     attributes = kit.attributes(tf_type)
     identity_keys = [a.name for a in kit.stub.GetResourceIdentitySchemas(
         tf.GetResourceIdentitySchemas.Request()).identity_schemas[tf_type].identity_attributes]
-    require(all(state.get(k) is not None for k in identity_keys), f"create: identity {identity_keys} not in state")
+    # the identity the create answered (its attributes need not be resource
+    # attributes: account_id, region), else the identity attributes of the state
+    identity = kit.last_identity if isinstance(kit.last_identity, dict) else \
+        {k: state.get(k) for k in identity_keys}
+    require(all(identity.get(k) is not None for k in identity_keys),
+            f"create: identity {identity_keys} not answered: {identity}")
     read = kit.read(tf_type, state)
     require(read == state, f"read after create differs: {read} != {state}")
 
@@ -1048,28 +1115,41 @@ def plain_check_lifecycle(kit: PlainKit) -> None:
         paths = {p.steps[0].attribute_name for p in replace_plan.requires_replace}
         require(set(sample.replace) <= paths, f"create-only change must require replace: {paths}")
 
-    identity = {k: state[k] for k in identity_keys}
     imported = kit.stub.ImportResourceState(tf.ImportResourceState.Request(
         type_name=tf_type, identity=tf.ResourceIdentityData(identity_data=kit.dv(identity, "identity", tf_type))))
     _no_errors(imported.diagnostics, "import")
     require(len(imported.imported_resources) == 1, "import must return one resource")
-    imported_state = kit.value(imported.imported_resources[0].state, "resource", tf_type)
+    resource = imported.imported_resources[0]
+    imported_state = kit.value(resource.state, "resource", tf_type)
+    require(isinstance(imported_state, dict), "import: no state")
+    # Terraform (and the engine's import) reads what was imported before using
+    # it: an importer may answer the identity alone (SDKv2 passthrough)
+    imported_state = kit.read(tf_type, imported_state, resource.private,
+                              resource.identity if resource.HasField("identity") else None)
+    require(isinstance(imported_state, dict), "read after import: no state")
     for name, value in state.items():
         if not attributes[name].sensitive:
             got = imported_state.get(name)
             require(_same_value(kit.driver, sample.type, name, got, value), f"import: {name} = {got!r}, want {value!r}")
 
-    if tf_type in kit.schema.list_resource_schemas:
+    list_config = _list_config(kit, sample.type, tf_type, {"buldoz:stack": stack})
+    if list_config is not None:
+        hooked = getattr(kit.driver, "list_config", None) is not None
+
         def listed() -> list[Any]:
             events = list(kit.stub.ListResource(tf.ListResource.Request(
-                type_name=tf_type, config=kit.dv({"tags": {"buldoz:stack": stack}}, "list", tf_type),
-                include_resource_object=True)))
+                type_name=tf_type, config=kit.dv(list_config, "list", tf_type), include_resource_object=True)))
             for event in events:
                 _no_errors(event.diagnostic, "list")
             return [_identity_of(kit, e.identity, tf_type) for e in events]
 
-        found = eventually(listed, lambda found: found == [identity], _lag(kit.driver))
-        require(found == [identity], f"list by owner tag: {found}, want [{identity}]")
+        # the kit's own tag filter lists exactly its object; a driver's list
+        # configuration may list more (no tag filter): the object is among them
+        def good(found: list[Any]) -> bool:
+            return identity in found if hooked else found == [identity]
+
+        found = eventually(listed, good, _lag(kit.driver))
+        require(good(found), f"list by owner tag: {found}, want {'among them ' if hooked else ''}[{identity}]")
 
     kit.delete(tf_type, state)
     require(kit.read(tf_type, state) is None, "read after delete must return a null state")
