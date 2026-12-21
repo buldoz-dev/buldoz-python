@@ -24,7 +24,7 @@ def test_registry_and_plain_surface_read_entries_on_first_use():
     registry = Registry(REGISTRY)
     plain = _Plain(registry)
     assert registry.bundle._entries == {}  # noqa: SLF001 - nothing read but the index
-    assert "fake:Tagged" in registry.types and len(registry.types) == len(registry.bundle.index)
+    assert "fake:Tagged" in registry.types and len(registry.types) == len(registry.bundle.types())
     assert registry.get("fake:Tagged").primary == ["Id"]
     assert set(registry.bundle._entries) == {"fake:Tagged"}  # noqa: SLF001
     assert plain._spec("fake_tagged").name == "fake:Tagged"  # noqa: SLF001

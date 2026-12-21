@@ -12,6 +12,7 @@
     "docs/specs/m0/fake-registry": "vendor/buldoz/docs/specs/m0/fake-registry",
     "conformance/fixtures/jcs": "vendor/buldoz/conformance/fixtures/jcs",
     "conformance/fixtures/ir": "vendor/buldoz/conformance/fixtures/ir",
-    "conformance/fixtures/frontend-cases": "vendor/buldoz/conformance/fixtures/frontend-cases"
+    "conformance/fixtures/frontend-cases": "vendor/buldoz/conformance/fixtures/frontend-cases",
+    "packages/buldoz-engine/src/buldoz_engine/builtin_registry": "packages/buldoz-frontend/src/buldoz/_builtin_registry"
   }
 }

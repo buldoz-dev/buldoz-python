@@ -18,8 +18,9 @@ FAKE = SPECS / "fake-registry"
 
 
 def _fake_entries() -> list[dict]:
-    index = load_json(FAKE / "index.json")
-    return [load_json(FAKE / "types" / (h.split(":", 1)[1] + ".json")) for h in index.values()]
+    index = load_json(FAKE / "index.json")  # types only: `<ns>::<name>` keys are functions (20)
+    return [load_json(FAKE / "types" / (h.split(":", 1)[1] + ".json")) for k, h in index.items()
+            if not k.partition(":")[2].startswith(":")]
 
 
 def test_fake_bundle_opens_and_every_entry_verifies():
@@ -33,7 +34,9 @@ def test_rg01_building_twice_gives_the_same_root_and_bytes(tmp_path):
     entries = _fake_entries()
     root_a = adapter.build_bundle(str(tmp_path / "a"), "fake", "2026.12.0", entries)
     root_b = adapter.build_bundle(str(tmp_path / "b"), "fake", "2026.12.0", list(reversed(entries)))
-    assert root_a == root_b == load_json(FAKE / "manifest.json")["root"]
+    # the types alone: the fixture's root also covers its functions layer (20), whose
+    # bundle without them is the manifest's first layer
+    assert root_a == root_b == load_json(FAKE / "manifest.json")["layers"][0]["hash"]
     for f in (tmp_path / "a").rglob("*.json"):
         assert f.read_bytes() == (tmp_path / "b" / f.relative_to(tmp_path / "a")).read_bytes()
 
