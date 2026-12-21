@@ -101,7 +101,9 @@ def install_allowances(kind: str, allow: Mapping[str, Any], *, root: str | os.Pa
     base = Path(root)
     allow_run = bool(allow.get("run"))
     allow_net = bool(allow.get("net"))
-    places = (*_absolute((str(w) for w in writable), base), *_absolute(allow.get("write") or [], base))
+    # /dev/null too: subprocess opens it read-write for a DEVNULL stream (bdz.Command, PP4)
+    places = (*_absolute((str(w) for w in writable), base), *_absolute(allow.get("write") or [], base),
+              os.path.realpath(os.devnull))
     sys.dont_write_bytecode = True
 
     def writable(path: Any, *, _places: tuple[str, ...] = places, _realpath: Any = os.path.realpath,
@@ -165,8 +167,10 @@ def _under(path: str, bases: Iterable[str]) -> bool:
 class _BoundaryFinder:
     """The ``sys.meta_path`` finder of ``install_boundary``."""
 
-    def __init__(self, kind: str, root: Path, allowed: Sequence[Path], declared: Mapping[str, str]):
+    def __init__(self, kind: str, root: Path, allowed: Sequence[Path], declared: Mapping[str, str],
+                 label: str | None = None):
         self.kind = kind
+        self.label = label  # an SDK built-in ("buldoz:command"): its code is not the project's to move
         self.root = os.path.realpath(root)
         self.allowed = tuple(os.path.realpath(p) for p in allowed)
         self.declared = dict(declared)  # absolute dir -> as declared (for the message)
@@ -198,8 +202,13 @@ class _BoundaryFinder:
         importer = _importer()
         rel = os.path.relpath(origin, self.root)
         where = os.path.relpath(importer, self.root) if importer and _under(importer, (self.root,)) else importer
-        boundary = self.declared.get(self.allowed[0], self.allowed[0]) if self.allowed else "?"
         directory = os.path.relpath(os.path.dirname(origin), self.root)
+        if self.label is not None:
+            return (f"project provider {self.kind} ({self.label}): {where or 'the provider'} imports {name} "
+                    f"({rel}), a project file outside its `code` dirs: ProviderImportOutsideBoundary — the "
+                    f"fingerprint covers those only. List its directory in `code` (code = [\"{directory}\"]) "
+                    f"on [providers] {self.kind} (19 § Import boundary)")
+        boundary = self.declared.get(self.allowed[0], self.allowed[0]) if self.allowed else "?"
         return (f"project provider {self.kind}: {where or 'the provider'} imports {name} ({rel}), a project file "
                 f"outside its boundary ({boundary}): ProviderImportOutsideBoundary — the fingerprint covers the "
                 f"boundary only. Move it into {boundary}, or list its directory in `code` "
@@ -221,14 +230,16 @@ def _importer() -> str | None:
 
 
 def install_boundary(kind: str, *, root: str | os.PathLike[str], boundary: str | os.PathLike[str],
-                     code: Sequence[str | os.PathLike[str]] = ()) -> None:
+                     code: Sequence[str | os.PathLike[str]] = (), label: str | None = None) -> None:
     """Refuse imports of project files outside ``boundary`` and the ``code``
     dirs (module docstring); append the project root to ``sys.path`` so the
-    ``code`` dirs' modules import by their path under the root."""
+    ``code`` dirs' modules import by their path under the root. ``label``
+    names an SDK built-in (``buldoz:command``), whose boundary is its own
+    package: a refusal then points at ``code`` only."""
     base = Path(root)
     allowed = [Path(boundary), *(Path(c) for c in code)]
     declared = {os.path.realpath(p): os.path.relpath(os.path.realpath(p), os.path.realpath(base))
                 for p in allowed}
-    sys.meta_path.insert(0, _BoundaryFinder(kind, base, allowed, declared))
+    sys.meta_path.insert(0, _BoundaryFinder(kind, base, allowed, declared, label))
     if str(base) not in sys.path:
         sys.path.append(str(base))

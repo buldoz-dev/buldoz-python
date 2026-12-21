@@ -122,13 +122,19 @@ def synth(
     answers: dict[str, Any] | None = None,
     previous_stacks: list[str] | None = None,
     project_namespaces: Iterable[str] = (),
+    builtins: dict[str, str] | None = None,
+    code: dict[str, list[str | os.PathLike[str]]] | None = None,
 ) -> dict[str, Any]:
     """Run ``entry`` in this process and return its IR (see module docstring).
 
     ``known`` maps ``"<address>#<dotted path>"`` to values known at plan (6c);
     ``stacks`` maps a stack name to ``{"exports": {...}, "resources": {...}}``;
     ``answers``: the engine's answer lists (module docstring); ``previous_stacks``:
-    hello's ``previous_stacks`` (a stack rename, 14)."""
+    hello's ``previous_stacks`` (a stack rename, 14). ``project_namespaces``:
+    project providers' namespaces; ``builtins``: ``{ns: "command"}`` for a
+    ``project = "buldoz:command"`` provider (19 § bdz.Command); ``code``:
+    ``{ns: [dirs]}``, a project provider's ``code`` dirs (relative to the
+    entry's directory, or absolute) — each marked as the engine marks it."""
     entry_path = Path(entry).resolve()
     root = str(entry_path.parent)
     hello: dict[str, Any] = {"stack": stack, "project": project, "backends": {}, "config": dict(config or {}),
@@ -138,8 +144,13 @@ def synth(
     for ns, path in (registries or {}).items():
         manifest = json.loads((Path(path) / "manifest.json").read_text("utf-8"))
         hello["registries"][ns] = {"root": manifest["root"], "path": str(Path(path).resolve())}
-        if ns in set(project_namespaces):  # a project provider's namespace (19), as the engine marks it
+        if ns in set(project_namespaces) or ns in (builtins or {}):  # a project provider's namespace (19)
             hello["registries"][ns]["project"] = True
+        if ns in (builtins or {}):
+            hello["registries"][ns]["builtin"] = builtins[ns]  # type: ignore[index]
+        if ns in (code or {}):
+            hello["registries"][ns]["code"] = [str((entry_path.parent / d).resolve())
+                                               for d in code[ns]]  # type: ignore[index]
     lock_data = json.loads(Path(lock).read_text("utf-8")) if lock else {"entries": {}}
     channel = _InProcessChannel(hello=hello, lock=lock_data, known=known or {}, stacks=stacks or {},
                                 answers=answers)

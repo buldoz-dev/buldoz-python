@@ -18,7 +18,7 @@ from typing import Any
 
 from ._program import BuldozError
 
-__all__ = ["backend_defaults", "bundle", "is_project"]
+__all__ = ["backend_defaults", "builtin_namespaces", "bundle", "code_dirs", "is_project"]
 
 
 def is_project(ns: str) -> bool:
@@ -33,6 +33,31 @@ def is_project(ns: str) -> bool:
     except runtime.NotInSynth:  # a Provider built outside synth (unit tests)
         return False
     return bool(spec.get("project"))
+
+
+def _hello_registries() -> dict[str, Any]:
+    from .synth import runtime
+
+    try:
+        return runtime.hello().get("registries") or {}
+    except runtime.NotInSynth:
+        return {}
+
+
+def builtin_namespaces(name: str) -> list[str]:
+    """The namespaces whose provider is the SDK built-in ``buldoz:<name>``:
+    the engine marks their hello entry ``"builtin": "<name>"`` (19 §
+    bdz.Command, PP4)."""
+    return sorted(ns for ns, spec in _hello_registries().items()
+                  if isinstance(spec, dict) and spec.get("builtin") == name)
+
+
+def code_dirs(ns: str) -> list[str] | None:
+    """The absolute ``code`` dirs of a project provider's namespace, as the
+    engine names them in hello (``"code"``); None when it names none."""
+    spec = _hello_registries().get(ns) or {}
+    code = spec.get("code") if isinstance(spec, dict) else None
+    return [str(c) for c in code] if isinstance(code, list) else None
 
 
 class Bundle:

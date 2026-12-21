@@ -38,7 +38,15 @@ What the compilation encodes:
 - ``ownership = "tags"`` with one ``project.input(tags=True)`` map field and
   a ``list(ctx)`` method -> ``tags`` ownership (the engine's markers are
   written in that field, ``by_owner`` observe and rebuild work); default
-  ``state_only``.
+  ``state_only``;
+- ``timeouts = {"create": "PT10M", ...}`` -> the entry's ``timeouts`` (the
+  action's deadline when the node sets none, ``ctx.deadline``);
+  ``create_before_destroy = False`` -> ``cbd_default`` (replace deletes
+  first);
+- ``name="..."`` on a field -> the entry property's name, when it cannot be
+  the Python attribute's (a property named like an operation: ``bdz.Command``'s
+  ``create``/``update``/``delete``); ``project.Input[typing.Any]`` -> a
+  property of any JSON type.
 
 The operations (PP2) run in the worker host (``buldoz_provider.host``):
 ``create`` returns the output values (the identifier outputs included);
@@ -56,11 +64,13 @@ from __future__ import annotations
 import re
 import sys
 import typing
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 __all__ = ["AlreadyExists", "Context", "DependencyViolation", "Error", "Fatal", "Forbidden", "Input", "Invalid",
            "NotFound", "OperationInProgress", "Output", "PreconditionFailed", "ProjectError", "QuotaExceeded",
-           "Resource", "Throttled", "Transient", "compile_entries", "compile_entry", "input", "output"]
+           "Resource", "Secret", "Throttled", "Transient", "compile_entries", "compile_entry", "input", "output"]
 
 _MISSING = object()
 
@@ -73,6 +83,11 @@ OPERATIONS = ("create", "read", "update", "delete", "check", "upgrade", "list")
 
 # Ownership strategies a project type may declare (19 § Authoring, entry facts).
 _OWNERSHIP = ("state_only", "tags")
+
+# The operations an entry's ``timeouts`` may name, and its ISO 8601 durations
+# (registry-entry.schema.json ``duration``).
+_TIMEOUT_OPS = ("create", "update", "delete")
+_DURATION = re.compile(r"^P(?!$)(\d+D)?(T(?=\d)(\d+H)?(\d+M)?(\d+S)?)?$")
 
 # 11 § names: the snake_case binding the front-end exposes.
 _FIELD_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -149,15 +164,37 @@ class Context:
     backend ``config``, the ``phase`` (``observe`` for reads, ``apply`` for
     mutations), a ``log`` (the worker's stderr, captured and redacted by the
     engine), a ``tmp`` directory of the worker's own, the ``kind`` and the
-    ``type`` — never engine internals."""
+    ``type`` — never engine internals. **(PP4)** Also the project ``root``
+    and the declared ``code`` directories (absolute paths), and the
+    ``deadline`` of a mutation (``datetime`` in UTC, from the node's
+    ``lifecycle.timeouts`` or the entry's ``timeouts``; ``None`` when the
+    engine sent none, and for reads)."""
 
-    __slots__ = ("config", "kind", "log", "phase", "tmp", "type")
+    __slots__ = ("code", "config", "deadline", "kind", "log", "phase", "root", "tmp", "type")
 
-    def __init__(self, *, kind: str, type: str, phase: str, config: dict[str, Any], log: Any, tmp: Any):  # noqa: A002
+    def __init__(self, *, kind: str, type: str, phase: str, config: dict[str, Any], log: Any, tmp: Any,  # noqa: A002
+                 root: Path | None = None, code: tuple[Path, ...] = (), deadline: datetime | None = None):
         self.kind, self.type, self.phase, self.config, self.log, self.tmp = kind, type, phase, config, log, tmp
+        self.root, self.code, self.deadline = root, tuple(code), deadline
 
     def __repr__(self) -> str:
         return f"Context(kind={self.kind!r}, type={self.type!r}, phase={self.phase!r})"
+
+
+class Secret:
+    """An output value sensitive for this object only (PP4): ``create`` /
+    ``update`` may return ``{"stdout": project.Secret(value)}`` — the engine
+    keeps it as a sensitive (generated) value, the worker's output redacts
+    it, as for an output declared ``sensitive=True``. ``bdz.Command`` marks
+    the streams listed in ``secret_outputs`` this way."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: Any):
+        self.value = value
+
+    def __repr__(self) -> str:
+        return "project.Secret(<redacted>)"
 
 
 class _Annotation:
@@ -189,11 +226,14 @@ class Output:
 class _Field:
     """Options attached to a declared field (``project.input`` / ``project.output``)."""
 
-    __slots__ = ("kind", "sensitive", "required", "default", "identifier", "create_only", "doc", "py_type", "tags")
+    __slots__ = ("kind", "sensitive", "required", "default", "identifier", "create_only", "doc", "py_type", "tags",
+                 "name")
 
     def __init__(self, kind: str, *, sensitive: bool = False, required: bool = True, default: Any = _MISSING,
-                 identifier: bool = False, create_only: bool = False, doc: str | None = None, tags: bool = False):
+                 identifier: bool = False, create_only: bool = False, doc: str | None = None, tags: bool = False,
+                 name: str | None = None):
         self.kind = kind
+        self.name = name  # the entry property's name, when not the attribute's
         self.py_type: Any = None
         self.sensitive = bool(sensitive)
         self.required = bool(required)
@@ -205,19 +245,24 @@ class _Field:
 
 
 def input(*, sensitive: bool = False, required: bool = True, default: Any = _MISSING,  # noqa: A001
-          create_only: bool = False, doc: str | None = None, tags: bool = False) -> Any:
+          create_only: bool = False, doc: str | None = None, tags: bool = False, name: str | None = None) -> Any:
     """Options for an input field (19 § Authoring). ``default`` goes into the
     entry's per-property metadata (absent ≡ default in comparisons, 11).
     ``tags=True`` (a ``dict`` field, with ``ownership = "tags"``): the
-    resource's tag map, where the engine writes its ownership markers."""
+    resource's tag map, where the engine writes its ownership markers.
+    ``name``: the property's name in the entry (and in ``desired``/``prior``)
+    when it differs from the attribute — a property named like an operation
+    (``create_command: project.Input[Any] = project.input(name="create")``)."""
     return _Field("input", sensitive=sensitive, required=required, default=default,
-                  create_only=create_only, doc=doc, tags=tags)
+                  create_only=create_only, doc=doc, tags=tags, name=name)
 
 
-def output(*, identifier: bool = False, sensitive: bool = False, doc: str | None = None) -> Any:
+def output(*, identifier: bool = False, sensitive: bool = False, doc: str | None = None,
+           name: str | None = None) -> Any:
     """Options for an output field. ``identifier=True`` on the output(s)
-    forming the primary identifier (at least one per type)."""
-    return _Field("output", identifier=identifier, sensitive=sensitive, doc=doc)
+    forming the primary identifier (at least one per type). ``name`` as for
+    ``input``."""
+    return _Field("output", identifier=identifier, sensitive=sensitive, doc=doc, name=name)
 
 
 class Resource:
@@ -242,6 +287,18 @@ class Resource:
     #: markers and rebuild work; 19 § Plan and apply semantics).
     ownership = "state_only"
 
+    #: ``{"create": "PT10M", "update": …, "delete": …}`` (ISO 8601): the
+    #: entry's ``timeouts``, each operation's deadline when the node's
+    #: ``lifecycle.timeouts`` sets none (``ctx.deadline``). Default: none (the
+    #: engine's own default applies).
+    timeouts: dict[str, str] | None = None
+
+    #: The replacement order when the node does not choose (the entry's
+    #: ``cbd_default``): ``False`` deletes the old object before creating the
+    #: new one. Default ``None``: 12 § A6's rule (create first, the identity
+    #: being provider-assigned).
+    create_before_destroy: bool | None = None
+
 
 # --------------------------------------------------------------------------- compilation
 
@@ -256,6 +313,10 @@ def _annotations_of(cls: type) -> dict[str, Any]:
     return out
 
 
+# Class attributes of ``Resource`` that are settings, not declared fields.
+_SETTINGS = ("schema_version", "ownership", "timeouts", "create_before_destroy")
+
+
 def _resolve(annotation: Any, cls: type, name: str) -> Any:
     """A ``from __future__ import annotations`` module leaves strings."""
     if not isinstance(annotation, str):
@@ -267,7 +328,10 @@ def _resolve(annotation: Any, cls: type, name: str) -> Any:
         raise ProjectError(f"{cls.__name__}.{name}: cannot evaluate annotation {annotation!r}") from None
 
 
-def _json_type(py_type: Any, where: str) -> str:
+def _json_type(py_type: Any, where: str) -> str | None:
+    """The property's JSON type; None for ``typing.Any`` (any JSON value)."""
+    if py_type is Any:
+        return None
     origin = typing.get_origin(py_type) or py_type
     json_type = _TYPES.get(origin)
     if json_type is None:
@@ -279,7 +343,7 @@ def _fields_of(cls: type) -> dict[str, _Field]:
     """Resolve annotations + assigned options into one ``_Field`` per field."""
     fields: dict[str, _Field] = {}
     for name, raw in _annotations_of(cls).items():
-        if name.startswith("_") or name in ("schema_version", "ownership"):
+        if name.startswith("_") or name in _SETTINGS:
             continue
         annotation = _resolve(raw, cls, name)
         where = f"{cls.__name__}.{name}"
@@ -301,9 +365,13 @@ def _fields_of(cls: type) -> dict[str, _Field]:
             raise ProjectError(f"{where}: assign project.input(...)/project.output(...) options "
                                f"(a plain default goes in project.input(default=...))")
         if name in OPERATIONS or name == "ownership":
-            raise ProjectError(f"{where}: {name!r} is an operation name, not a field")
-        if not _FIELD_NAME.match(name):
+            raise ProjectError(f"{where}: {name!r} is an operation name, not a field (name the attribute "
+                               f"otherwise and keep the property's name with project.input(name={name!r}))")
+        prop = field.name or name
+        if not _FIELD_NAME.match(prop):
             raise ProjectError(f"{where}: a field name is snake_case ([a-z][a-z0-9_]*, 11 § names)")
+        if prop in fields:
+            raise ProjectError(f"{where}: two fields named {prop!r}")
         if field.kind == "output" and field.create_only:
             raise ProjectError(f"{where}: create_only is for inputs")
         if field.kind == "input" and field.identifier:
@@ -311,7 +379,7 @@ def _fields_of(cls: type) -> dict[str, _Field]:
         if field.tags and (field.kind != "input" or _json_type(annotation.py_type, where) != "object"):
             raise ProjectError(f"{where}: tags=True is for a dict input (the tag map)")
         field.py_type = annotation.py_type  # type: ignore[attr-defined]
-        fields[name] = field
+        fields[prop] = field
     return fields
 
 
@@ -339,7 +407,8 @@ def compile_entry(cls: type[Resource], ns: str) -> dict[str, Any]:
     properties: dict[str, Any] = {}
     meta: dict[str, Any] = {}
     for field_name, field in fields.items():
-        prop: dict[str, Any] = {"type": _json_type(field.py_type, f"{name}.{field_name}")}
+        json_type = _json_type(field.py_type, f"{name}.{field_name}")
+        prop: dict[str, Any] = {"type": json_type} if json_type else {}
         if field.doc:
             prop["description"] = field.doc
         properties[field_name] = prop
@@ -396,6 +465,19 @@ def compile_entry(cls: type[Resource], ns: str) -> dict[str, Any]:
     }
     if create_only:
         entry["create_only"] = [[n] for n in create_only]
+    timeouts = getattr(cls, "timeouts", None)
+    if timeouts is not None:
+        if (not isinstance(timeouts, dict) or not set(timeouts) <= set(_TIMEOUT_OPS)
+                or not all(isinstance(v, str) and _DURATION.match(v) for v in timeouts.values())):
+            raise ProjectError(f"{name}: timeouts maps {', '.join(_TIMEOUT_OPS)} to ISO 8601 durations "
+                               "(\"PT10M\")")
+        if timeouts:
+            entry["timeouts"] = dict(sorted(timeouts.items()))
+    cbd = getattr(cls, "create_before_destroy", None)
+    if cbd is not None:
+        if not isinstance(cbd, bool):
+            raise ProjectError(f"{name}: create_before_destroy is True, False or None")
+        entry["cbd_default"] = cbd
     if meta:
         entry["properties"] = meta
     doc = (cls.__doc__ or "").strip().splitlines()
