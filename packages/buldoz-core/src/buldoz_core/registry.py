@@ -3,8 +3,9 @@
 A bundle is a directory::
 
     manifest.json            ns, version, root, files {path: hash}, layers, engine
-    index.json               {type: entry hash}, stored as its JCS bytes
+    index.json               {type or function ref: entry hash}, stored as its JCS bytes
     types/<hex>.json         one compiled entry per type, stored as its JCS bytes
+    functions/<hex>.json     one compiled entry per function (20), stored as its JCS bytes
     normalizers/vectors.json test vectors of every referenced normalizer
     provenance.json          where each field came from
 
@@ -18,6 +19,12 @@ of the provider (RG-03).
 ``write_bundle`` produces a bundle from already-compiled entries,
 deterministically. Merging layers into entries (overrides, provenance) is
 the registry build tool of build-order step 16.
+
+Function refs (``<ns>::<name>``, 20 § Function entry) share the index with
+type refs (``<ns>:<name>``, even ``aws:AWS::S3::Bucket``): ``types()`` lists
+the types only, ``functions()`` the functions (``is_function_ref``). This
+loader reads type entries; function entries are the engine's and the
+provider's (``buldoz_provider.functions``).
 """
 
 from __future__ import annotations
@@ -33,9 +40,15 @@ from .diagnostics import Diagnostic, ValidationFailed
 from .hashing import digest, digest_bytes, is_hash
 from .jcs import canonicalize
 
-__all__ = ["Bundle", "RegistryError", "registry_entry_schema", "write_bundle"]
+__all__ = ["Bundle", "RegistryError", "is_function_ref", "registry_entry_schema", "write_bundle"]
 
 MANIFEST_VERSION = 1
+
+
+def is_function_ref(key: str) -> bool:
+    """A bundle index key naming a function (``<ns>::<name>``), not a type
+    (``<ns>:<name>``: ``aws:AWS::S3::Bucket`` is a type)."""
+    return key.partition(":")[2].startswith(":")
 
 
 class RegistryError(ValidationFailed):
@@ -149,7 +162,12 @@ class Bundle:
         return self.manifest["root"]
 
     def types(self) -> list[str]:
-        return sorted(self.index)
+        """The type refs of the index, sorted (function refs left out, 11 § Build output)."""
+        return sorted(k for k in self.index if not is_function_ref(k))
+
+    def functions(self) -> list[str]:
+        """The function refs of the index, sorted (20 § Function entry)."""
+        return sorted(k for k in self.index if is_function_ref(k))
 
     def __contains__(self, type_name: str) -> bool:
         return type_name in self.index

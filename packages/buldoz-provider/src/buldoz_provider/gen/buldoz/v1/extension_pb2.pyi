@@ -135,7 +135,7 @@ class DescribeRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class DescribeResponse(_message.Message):
-    __slots__ = ("kind", "contract", "config_schema", "identity_config", "types", "capabilities", "ownership_codec", "pid_format", "concurrency")
+    __slots__ = ("kind", "contract", "config_schema", "identity_config", "types", "capabilities", "ownership_codec", "pid_format", "concurrency", "functions")
     class TypesEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -143,6 +143,13 @@ class DescribeResponse(_message.Message):
         key: str
         value: TypeInfo
         def __init__(self, key: _Optional[str] = ..., value: _Optional[_Union[TypeInfo, _Mapping]] = ...) -> None: ...
+    class FunctionsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: FunctionInfo
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[_Union[FunctionInfo, _Mapping]] = ...) -> None: ...
     KIND_FIELD_NUMBER: _ClassVar[int]
     CONTRACT_FIELD_NUMBER: _ClassVar[int]
     CONFIG_SCHEMA_FIELD_NUMBER: _ClassVar[int]
@@ -152,6 +159,7 @@ class DescribeResponse(_message.Message):
     OWNERSHIP_CODEC_FIELD_NUMBER: _ClassVar[int]
     PID_FORMAT_FIELD_NUMBER: _ClassVar[int]
     CONCURRENCY_FIELD_NUMBER: _ClassVar[int]
+    FUNCTIONS_FIELD_NUMBER: _ClassVar[int]
     kind: str
     contract: int
     config_schema: JsonValue
@@ -161,7 +169,8 @@ class DescribeResponse(_message.Message):
     ownership_codec: OwnershipCodec
     pid_format: str
     concurrency: Concurrency
-    def __init__(self, kind: _Optional[str] = ..., contract: _Optional[int] = ..., config_schema: _Optional[_Union[JsonValue, _Mapping]] = ..., identity_config: _Optional[_Iterable[str]] = ..., types: _Optional[_Mapping[str, TypeInfo]] = ..., capabilities: _Optional[_Union[Capabilities, _Mapping]] = ..., ownership_codec: _Optional[_Union[OwnershipCodec, _Mapping]] = ..., pid_format: _Optional[str] = ..., concurrency: _Optional[_Union[Concurrency, _Mapping]] = ...) -> None: ...
+    functions: _containers.MessageMap[str, FunctionInfo]
+    def __init__(self, kind: _Optional[str] = ..., contract: _Optional[int] = ..., config_schema: _Optional[_Union[JsonValue, _Mapping]] = ..., identity_config: _Optional[_Iterable[str]] = ..., types: _Optional[_Mapping[str, TypeInfo]] = ..., capabilities: _Optional[_Union[Capabilities, _Mapping]] = ..., ownership_codec: _Optional[_Union[OwnershipCodec, _Mapping]] = ..., pid_format: _Optional[str] = ..., concurrency: _Optional[_Union[Concurrency, _Mapping]] = ..., functions: _Optional[_Mapping[str, FunctionInfo]] = ...) -> None: ...
 
 class TypeInfo(_message.Message):
     __slots__ = ("registry_entry_hash", "entry")
@@ -170,6 +179,12 @@ class TypeInfo(_message.Message):
     registry_entry_hash: str
     entry: JsonValue
     def __init__(self, registry_entry_hash: _Optional[str] = ..., entry: _Optional[_Union[JsonValue, _Mapping]] = ...) -> None: ...
+
+class FunctionInfo(_message.Message):
+    __slots__ = ("registry_entry_hash",)
+    REGISTRY_ENTRY_HASH_FIELD_NUMBER: _ClassVar[int]
+    registry_entry_hash: str
+    def __init__(self, registry_entry_hash: _Optional[str] = ...) -> None: ...
 
 class Capabilities(_message.Message):
     __slots__ = ("events", "lro", "unowned_since", "put_secret", "sink_schemes", "kek_schemes", "owned_types", "permissions")
@@ -1096,3 +1111,33 @@ class CheckPermissionsResponse(_message.Message):
     results: _containers.RepeatedCompositeFieldContainer[CheckPermissionsResponse.Result]
     error: Error
     def __init__(self, evaluated_principal: _Optional[str] = ..., results: _Optional[_Iterable[_Union[CheckPermissionsResponse.Result, _Mapping]]] = ..., error: _Optional[_Union[Error, _Mapping]] = ...) -> None: ...
+
+class CallFunctionsRequest(_message.Message):
+    __slots__ = ("calls",)
+    class Call(_message.Message):
+        __slots__ = ("call_id", "function", "args")
+        CALL_ID_FIELD_NUMBER: _ClassVar[int]
+        FUNCTION_FIELD_NUMBER: _ClassVar[int]
+        ARGS_FIELD_NUMBER: _ClassVar[int]
+        call_id: int
+        function: str
+        args: _containers.RepeatedCompositeFieldContainer[JsonValue]
+        def __init__(self, call_id: _Optional[int] = ..., function: _Optional[str] = ..., args: _Optional[_Iterable[_Union[JsonValue, _Mapping]]] = ...) -> None: ...
+    CALLS_FIELD_NUMBER: _ClassVar[int]
+    calls: _containers.RepeatedCompositeFieldContainer[CallFunctionsRequest.Call]
+    def __init__(self, calls: _Optional[_Iterable[_Union[CallFunctionsRequest.Call, _Mapping]]] = ...) -> None: ...
+
+class CallFunctionsResponse(_message.Message):
+    __slots__ = ("results",)
+    class Result(_message.Message):
+        __slots__ = ("call_id", "value", "error")
+        CALL_ID_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        ERROR_FIELD_NUMBER: _ClassVar[int]
+        call_id: int
+        value: JsonValue
+        error: Error
+        def __init__(self, call_id: _Optional[int] = ..., value: _Optional[_Union[JsonValue, _Mapping]] = ..., error: _Optional[_Union[Error, _Mapping]] = ...) -> None: ...
+    RESULTS_FIELD_NUMBER: _ClassVar[int]
+    results: _containers.RepeatedCompositeFieldContainer[CallFunctionsResponse.Result]
+    def __init__(self, results: _Optional[_Iterable[_Union[CallFunctionsResponse.Result, _Mapping]]] = ...) -> None: ...

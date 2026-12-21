@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from buldoz_core.registry import Bundle
+from buldoz_core.registry import Bundle, is_function_ref
 
 if TYPE_CHECKING:  # pragma: no cover
     from jsonschema import Draft202012Validator
@@ -251,10 +251,10 @@ class _Types(Mapping[str, TypeSpec]):
         return iter(self._bundle.types())
 
     def __len__(self) -> int:
-        return len(self._bundle.index)
+        return len(self._bundle.types())
 
     def __contains__(self, name: object) -> bool:
-        return name in self._bundle.index
+        return name in self._bundle.index and not is_function_ref(str(name))
 
 
 __all__ = ["Registry", "TypeSpec", "strip_paths", "values_at"]

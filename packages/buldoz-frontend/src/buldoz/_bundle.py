@@ -51,7 +51,8 @@ class Bundle:
         return self._manifest
 
     def types(self) -> list[str]:
-        return sorted(self.index)
+        """The type refs (a function ref, ``<ns>::<name>``, is not a type: 20)."""
+        return sorted(k for k in self.index if not k.partition(":")[2].startswith(":"))
 
     def entry(self, type_name: str) -> dict[str, Any]:
         cached = self._entries.get(type_name)

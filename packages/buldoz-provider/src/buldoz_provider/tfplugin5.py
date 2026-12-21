@@ -14,6 +14,11 @@ is dropped (v5 ``prepared_config``, v6 ``nested_type``).
 its own (found driving hashicorp/aws 6.75.0, buldoz-aws ``conformance/tfaws``).
 The engine has its own facade for the two protocols; this one serves the
 kit, which takes a channel.
+
+``v5_servicer(provider)`` is the other direction: a tfplugin5 ``Provider``
+servicer over a tfplugin6 one, each request and answer converted the same
+way — a provider (the fake, for FN-10's protocol-5 path) serving protocol 5
+from its tfplugin6 surface.
 """
 
 from __future__ import annotations
@@ -24,9 +29,10 @@ from typing import Any
 from google.protobuf.message_factory import GetMessageClass
 
 from .gen.tfplugin5 import tfplugin5_pb2 as tf5
+from .gen.tfplugin5 import tfplugin5_pb2_grpc as tf5_grpc
 from .gen.tfplugin6 import tfplugin6_pb2 as tf6
 
-__all__ = ["RENAMED", "V5Channel", "convert"]
+__all__ = ["RENAMED", "V5Channel", "convert", "v5_servicer"]
 
 # tfplugin6 method → tfplugin5 method, where the name differs
 RENAMED = {
@@ -120,3 +126,31 @@ class V5Channel:
         return _missing(path.rsplit("/", 1)[-1])
 
     stream_stream = stream_unary
+
+
+def v5_servicer(provider: Any) -> Any:
+    """A ``tfplugin5.Provider`` servicer answering each v5 RPC with the
+    tfplugin6 servicer ``provider``'s method of the same operation, the
+    messages converted by field name (``convert``). A v5 RPC with no v6
+    counterpart answers UNIMPLEMENTED (the generated default)."""
+    inverse = {v5: v6 for v6, v5 in RENAMED.items()}
+    methods: dict[str, Callable[..., Any]] = {}
+    for m5 in _V5.methods:
+        m6 = _V6.methods_by_name.get(inverse.get(m5.name, m5.name))
+        if m6 is None or m5.client_streaming:
+            continue
+        methods[m5.name] = _v5_method(provider, m6.name, GetMessageClass(m6.input_type),
+                                      GetMessageClass(m5.output_type), m5.server_streaming)
+    return type("V5Provider", (tf5_grpc.ProviderServicer,), methods)()
+
+
+def _v5_method(provider: Any, name6: str, req6: type, resp5: type, streaming: bool) -> Callable[..., Any]:
+    if streaming:
+        def stream(self: Any, request: Any, context: Any) -> Iterator[Any]:
+            for item in getattr(provider, name6)(convert(request, req6), context):
+                yield convert(item, resp5)
+        return stream
+
+    def unary(self: Any, request: Any, context: Any) -> Any:
+        return convert(getattr(provider, name6)(convert(request, req6), context), resp5)
+    return unary

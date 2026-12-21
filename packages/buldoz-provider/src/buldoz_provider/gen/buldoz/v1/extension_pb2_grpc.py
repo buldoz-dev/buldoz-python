@@ -124,6 +124,11 @@ class ExtensionStub:
                 request_serializer=buldoz_dot_v1_dot_extension__pb2.CheckPermissionsRequest.SerializeToString,
                 response_deserializer=buldoz_dot_v1_dot_extension__pb2.CheckPermissionsResponse.FromString,
                 _registered_method=True)
+        self.CallFunctions = channel.unary_unary(
+                '/buldoz.v1.Extension/CallFunctions',
+                request_serializer=buldoz_dot_v1_dot_extension__pb2.CallFunctionsRequest.SerializeToString,
+                response_deserializer=buldoz_dot_v1_dot_extension__pb2.CallFunctionsResponse.FromString,
+                _registered_method=True)
 
 
 class ExtensionServicer:
@@ -276,6 +281,17 @@ class ExtensionServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def CallFunctions(self, request, context):
+        """20 § Evaluation at plan time. A batch of pure function calls: JSON
+        values, taxonomy errors. Served when DescribeResponse.functions is
+        non-empty. No phase, no backend, no credentials: a function depends on
+        its arguments only, and is served before and without UpdateCredentials
+        (20 § No credentials, no phase).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_ExtensionServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -368,6 +384,11 @@ def add_ExtensionServicer_to_server(servicer, server):
                     servicer.CheckPermissions,
                     request_deserializer=buldoz_dot_v1_dot_extension__pb2.CheckPermissionsRequest.FromString,
                     response_serializer=buldoz_dot_v1_dot_extension__pb2.CheckPermissionsResponse.SerializeToString,
+            ),
+            'CallFunctions': grpc.unary_unary_rpc_method_handler(
+                    servicer.CallFunctions,
+                    request_deserializer=buldoz_dot_v1_dot_extension__pb2.CallFunctionsRequest.FromString,
+                    response_serializer=buldoz_dot_v1_dot_extension__pb2.CallFunctionsResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -856,6 +877,33 @@ class Extension:
             '/buldoz.v1.Extension/CheckPermissions',
             buldoz_dot_v1_dot_extension__pb2.CheckPermissionsRequest.SerializeToString,
             buldoz_dot_v1_dot_extension__pb2.CheckPermissionsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CallFunctions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/buldoz.v1.Extension/CallFunctions',
+            buldoz_dot_v1_dot_extension__pb2.CallFunctionsRequest.SerializeToString,
+            buldoz_dot_v1_dot_extension__pb2.CallFunctionsResponse.FromString,
             options,
             channel_credentials,
             insecure,

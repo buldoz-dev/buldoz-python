@@ -33,6 +33,11 @@ When ``config`` says ``extension: false``, every RPC answers gRPC
 ``UNIMPLEMENTED``: the provider then looks like a plain Terraform provider
 (07 § Plain-provider mode), served by ``buldoz_provider.plain``.
 
+Functions (20): a provider declaring functions hands them to ``Extension``
+(``functions=``, a ``functions.Functions``), lists them in its ``Describe``
+(``describe_functions()``); ``CallFunctions`` serves them, phase-less and
+credential-less.
+
 Permissions (18, proposal; M7.2): a provider serving the capability
 returns it from ``permissions_capability()`` (and puts it in its
 ``Describe``), maps each call of the operation API to its native
@@ -56,6 +61,7 @@ import grpc
 from google.protobuf import duration_pb2, timestamp_pb2
 
 from .errors import CloudError
+from .functions import Function, Functions  # noqa: F401 - Functions: the constructor's type
 from .gen.buldoz.v1 import extension_pb2 as pb
 from .gen.buldoz.v1 import extension_pb2_grpc as pb_grpc
 from .permissions import (
@@ -206,9 +212,12 @@ class Extension(pb_grpc.ExtensionServicer):
     # partition of the ambient identity when the backend config names none (WhoAmI)
     default_partition: str | None = None
 
-    def __init__(self, registry: Registry, index: dict[str, str]):
+    def __init__(self, registry: Registry, index: dict[str, str], functions: Functions | None = None):
         self._registry = registry
         self._index = index
+        # 20: the functions the provider declares (``Describe.functions``,
+        # ``CallFunctions``); None or empty: none, CallFunctions UNIMPLEMENTED
+        self.functions = functions
         self._credentials: dict[tuple[str, int], Any] = {}
         self._lock = threading.Lock()
 
@@ -744,6 +753,28 @@ class Extension(pb_grpc.ExtensionServicer):
         except CloudError as exc:
             return pb.UnwrapKeyResponse(error=error_pb(exc))
         return pb.UnwrapKeyResponse(plaintext=base64.b64decode(out["plaintext"]))
+
+    # -- functions (20) -------------------------------------------------------------------
+
+    def describe_functions(self) -> dict[str, pb.FunctionInfo]:
+        """``DescribeResponse.functions``: every declared function with the
+        hash of the entry it implements (20 § Hash check). A provider puts it
+        in its ``Describe``."""
+        hashes = self.functions.hashes() if self.functions else {}
+        return {ref: pb.FunctionInfo(registry_entry_hash=h) for ref, h in hashes.items()}
+
+    def call_function(self, function: Function, args: list[Any]) -> Any:
+        """Run one checked call (hook: a provider wrapping every call, as the
+        fake's ``impure_function`` control does). Pure: the arguments only."""
+        return function.implementation(*args)
+
+    def CallFunctions(self, request, context):  # noqa: N802
+        """20 § Wire protocol: a batch of pure calls, no phase, no
+        credentials — served before and without ``UpdateCredentials``."""
+        self._gate(context)
+        if not self.functions:
+            context.abort(grpc.StatusCode.UNIMPLEMENTED, "this provider declares no functions")
+        return self.functions.serve_batch(request, pb, self.call_function)
 
     # -- permissions (18, proposal: M7.2) ------------------------------------------------
 
