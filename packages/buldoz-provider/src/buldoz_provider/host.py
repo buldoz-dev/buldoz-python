@@ -12,6 +12,12 @@ The declaration file is written by the engine::
     {"kind": "hooks", "project": "/abs/providers/hooks", "code": ["/abs/ops"],
      "root": "/abs/project", "allow": {...}}
 
+``project`` may instead name an SDK built-in, ``"buldoz:command"``
+(``buldoz_provider.builtins``, 19 § bdz.Command, PP4): the host imports the
+built-in's package (its boundary is the package's directory; the ``code``
+dirs are the project's part) and adds the allowances the built-in implies
+(``run = true`` for ``bdz.Command``).
+
 ``buldoz.v1`` is the registry-driven ``extension.Extension`` over a cloud
 operation API whose calls are the project's classes (``ProjectCloud``):
 ``ObserveBatch`` (``by_ids`` through ``read``; ``by_owner`` through
@@ -74,6 +80,7 @@ import tempfile
 import threading
 import traceback
 from collections.abc import Iterable, Mapping
+from datetime import UTC as _UTC
 from pathlib import Path
 from typing import Any
 
@@ -238,21 +245,24 @@ class ProjectCloud:
     semantics). Views are ``{pid, type, identifier, properties}``."""
 
     def __init__(self, kind: str, classes: Mapping[str, type], registry: _Entries, tmp: Path,
-                 secrets: SecretValues | None = None):
+                 secrets: SecretValues | None = None, root: Path | None = None, code: Iterable[Path] = ()):
         self.kind = kind
         self.classes = dict(classes)
         self.registry = registry
         self.tmp = tmp
+        self.root = root
+        self.code = tuple(code)
         self.secrets = secrets if secrets is not None else SecretValues()
         self.log = logging.getLogger(f"buldoz.project.{kind}")
 
     # -- helpers used by the extension too --------------------------------------
 
-    def context(self, type_name: str, phase: str, config: Mapping[str, Any] | None = None) -> Any:
+    def context(self, type_name: str, phase: str, config: Mapping[str, Any] | None = None,
+                deadline: Any = None) -> Any:
         from .project import Context
 
         return Context(kind=self.kind, type=type_name, phase=phase, config=dict(config or {}), log=self.log,
-                       tmp=self.tmp)
+                       tmp=self.tmp, root=self.root, code=self.code, deadline=deadline)
 
     def view(self, type_name: str, values: Mapping[str, Any], *, sensitive_inputs: bool = False) -> dict[str, Any]:
         """A view from the values an operation returned: the identifier from
@@ -424,7 +434,9 @@ class ProjectExtension(Extension):
         applied = from_jv(request.prior.applied) or {}
         observed = from_jv(request.prior.observed) or {}
         prior = {**observed, **applied}  # inputs as last applied over the last observed values
-        ctx = project.context(spec.name, "apply", instance)
+        # the action's deadline (05 § apply: from lifecycle.timeouts, else the entry's timeouts)
+        deadline = request.deadline.ToDatetime(tzinfo=_UTC) if request.HasField("deadline") else None
+        ctx = project.context(spec.name, "apply", instance, deadline)
         secrets = [s for name, value in desired.items() if spec.meta(name).get("sensitive")
                    for s in _sensitive_values(value)]
         project.secrets.add(secrets)  # redacted from the worker's output from now on (19 § Secrets)
@@ -439,8 +451,9 @@ class ProjectExtension(Extension):
             if not isinstance(outputs, Mapping):
                 raise _cloud_error("Fatal", "BadCreate",
                                    f"{spec.name}.create returned {type(outputs).__name__}, not a dict of outputs")
-            self._seen_outputs(spec, outputs)
-            return self._done(spec, project.view(spec.name, {**props, **outputs}))
+            outputs, marked = _unwrap(outputs)
+            self._seen_outputs(spec, outputs, marked)
+            return self._done(spec, {**project.view(spec.name, {**props, **outputs}), "sensitive": marked})
 
         if request.op == pb.ApplyRequest.DELETE:
             pid = pid_of(self.kind, spec.name, identifier) if isinstance(identifier, Mapping) else ""
@@ -461,17 +474,45 @@ class ProjectExtension(Extension):
         if outputs is not None and not isinstance(outputs, Mapping):
             raise _cloud_error("Fatal", "BadUpdate",
                                f"{spec.name}.update returned {type(outputs).__name__}, not a dict of outputs")
-        self._seen_outputs(spec, outputs or {})
-        before = {k: v for k, v in observed.items() if k in spec.read_only}
-        return self._done(spec, project.view(spec.name, {**before, **dict(identifier or {}), **props,
-                                                         **dict(outputs or {})}))
+        outputs, marked = _unwrap(outputs or {})
+        self._seen_outputs(spec, outputs, marked)
+        # an output kept from before stays sensitive when it was (a sealed value comes back as its marker)
+        before = {k: v for k, v in observed.items() if k in spec.read_only and k not in outputs}
+        marked += sorted(k for k, v in before.items() if isinstance(v, Mapping) and "$t" in v)
+        return self._done(spec, {**project.view(spec.name, {**before, **dict(identifier or {}), **props,
+                                                            **outputs}), "sensitive": marked})
 
+    def _done(self, spec: Any, view: dict[str, Any], generated: dict[str, Any] | None = None) -> Any:
+        """``Done`` with the outputs the operation marked (``project.Secret``)
+        among its sensitive paths, besides the declared ones."""
+        from .extension import path_of
 
-    def _seen_outputs(self, spec: Any, outputs: Mapping[str, Any]) -> None:
-        """A sensitive output (a generated secret) is redacted from the
-        worker's output from now on."""
-        self.project.secrets.add([s for name, value in outputs.items() if spec.meta(name).get("sensitive")
+        result = super()._done(spec, view, generated)
+        props = view.get("properties") or {}
+        extra = [n for n in view.get("sensitive") or () if n in props and not spec.meta(n).get("sensitive")]
+        result.done.properties.sensitive_paths.extend(path_of(n) for n in sorted(set(extra)))
+        return result
+
+    def _seen_outputs(self, spec: Any, outputs: Mapping[str, Any], marked: Iterable[str] = ()) -> None:
+        """A sensitive output (a generated secret, or one the operation
+        marked) is redacted from the worker's output from now on."""
+        marked = set(marked)
+        self.project.secrets.add([s for name, value in outputs.items()
+                                  if name in marked or spec.meta(name).get("sensitive")
                                   for s in _sensitive_values(value)])
+
+
+def _unwrap(outputs: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """The outputs with ``project.Secret`` values unwrapped, and their names."""
+    from .project import Secret
+
+    plain, marked = {}, []
+    for name, value in outputs.items():
+        if isinstance(value, Secret):
+            marked.append(name)
+            value = value.value
+        plain[name] = value
+    return plain, sorted(marked)
 
 
 class ProjectUpgrades:
@@ -529,13 +570,14 @@ class ProjectHost:
     """The services of one project provider: ``buldoz.v1`` and tfplugin6."""
 
     def __init__(self, kind: str, entries: dict[str, dict[str, Any]], classes: Mapping[str, type] | None = None,
-                 tmp: Path | None = None, secrets: SecretValues | None = None):
+                 tmp: Path | None = None, secrets: SecretValues | None = None, root: Path | None = None,
+                 code: Iterable[Path] = ()):
         self.kind = kind
         self.entries = entries
         if tmp is None:
             tmp = Path(tempfile.mkdtemp(prefix=f"bdz-{kind}-"))
             atexit.register(shutil.rmtree, tmp, True)
-        self.cloud = ProjectCloud(kind, classes or {}, _Entries(entries), tmp, secrets)
+        self.cloud = ProjectCloud(kind, classes or {}, _Entries(entries), tmp, secrets, root=root, code=code)
         self.servicer = ProjectExtension(kind, entries, self.cloud)
         self.upgrades = ProjectUpgrades(self.cloud)
 
@@ -582,8 +624,22 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     declaration = load_declaration(argv[0])
     kind = declaration["kind"]
-    boundary = Path(declaration["project"])
-    root = Path(declaration.get("root") or boundary.parent)
+    from .builtins import BuiltinError, builtin
+
+    try:
+        found = builtin(declaration["project"])  # "buldoz:<name>": an SDK built-in (PP4)
+    except BuiltinError as exc:
+        print(f"buldoz_provider.host: {exc}", file=sys.stderr)
+        return 2
+    boundary = found.directory if found is not None else Path(declaration["project"])
+    if found is None:
+        root = Path(declaration.get("root") or boundary.parent)
+    else:
+        root = Path(declaration.get("root") or os.getcwd())
+    allow = dict(declaration.get("allow") or {})
+    if found is not None:
+        allow.update(found.allow)  # what the built-in implies (bdz.Command: run = true)
+    code = [Path(c) for c in declaration.get("code") or []]
     from .guard import ProviderImportOutsideBoundary, install_allowances, install_boundary
 
     # 19 § The worker / § Secrets: its own temp dir, its output redacted
@@ -595,11 +651,11 @@ def main(argv: list[str] | None = None) -> int:
     handshake, sys.stdout = sys.stdout, sys.stderr
     socket_dir = os.environ.get("PLUGIN_UNIX_SOCKET_DIR") or str(tmp)
     # 19 § Import boundary and § Allowances, before any provider code runs
-    install_boundary(kind, root=root, boundary=boundary, code=[str(c) for c in declaration.get("code") or []])
-    install_allowances(kind, _absolute_allow(declaration.get("allow") or {}, root), root=root,
-                       writable=[tmp, socket_dir])
+    install_boundary(kind, root=root, boundary=boundary, code=[str(c) for c in code],
+                     label=declaration["project"] if found is not None else None)
+    install_allowances(kind, _absolute_allow(allow, root), root=root, writable=[tmp, socket_dir])
     try:
-        module = load_boundary(kind, boundary)
+        module = load_boundary(kind, boundary) if found is None else found.load()
     except ProviderImportOutsideBoundary as exc:
         print(f"buldoz_provider.host: {exc}", file=sys.stderr)
         return 2
@@ -619,7 +675,8 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
-    host = ProjectHost(kind, entries, {f"{kind}:{cls.__name__}": cls for cls in types}, tmp=tmp, secrets=secrets)
+    host = ProjectHost(kind, entries, {f"{kind}:{cls.__name__}": cls for cls in types}, tmp=tmp, secrets=secrets,
+                       root=root, code=code)
     from .goplugin import serve
 
     sys.stdout = handshake

@@ -45,8 +45,15 @@ fn = aws.lambda_.Function(...)            # `lambda` is a keyword: `lambda_`
   `AssetArchive`, `FileAsset`, `StringAsset`, `CustomResource`,
   `ProviderResource`, `InvokeOptions`, `export_secret` (exports are
   pointers, not stored values: export a sensitive resource attribute or a
-  `buldoz.secret_ref("ssm:/…")`), dynamic providers, the Automation API,
+  `buldoz.secret_ref("ssm:/…")`), the Automation API,
   `transformations` / `transforms`.
+- **Dynamic providers are project providers**: a `project.Resource` class
+  next to the program (`create`/`read`/`update`/`delete`, no `diff`),
+  declared in `buldoz.toml` (`[providers] hooks = { project =
+  "providers/hooks" }`), run by the engine and pinned by its code
+  fingerprint. `command.local.Command` is `buldoz.command.Command`, the
+  built-in one (`cmd = { project = "buldoz:command" }`); its `stdout` is
+  recorded, not an output the program can use. See [command.md](command.md).
 
 ## Compound settings (versioning, encryption, rules)
 

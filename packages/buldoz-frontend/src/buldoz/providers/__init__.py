@@ -63,6 +63,14 @@ def _build(ns: str) -> types.ModuleType:
 
     module.__getattr__ = service_module  # PEP 562
     module.__dir__ = lambda: sorted({*vars(module), *services})
+    from .._bundle import builtin_namespaces
+
+    if ns in builtin_namespaces("command"):
+        # 19 § bdz.Command: the namespace of `project = "buldoz:command"` serves
+        # the typed wrapper, the same class as buldoz.command.Command
+        from ..command import command_class
+
+        module.Command = command_class(ns)
     return module
 
 

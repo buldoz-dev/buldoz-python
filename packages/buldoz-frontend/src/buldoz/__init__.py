@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # what editors and type checkers see; at run time the names load lazily (below)
+    from . import command as command
     from . import log as log
     from ._program import BuldozError as BuldozError
     from ._program import UnknownAtSynth as UnknownAtSynth
@@ -78,6 +79,7 @@ _EXPORTS = {
     "Input": ("output", "Input"),
     "Inputs": ("output", "Inputs"),
     "log": ("log", None),
+    "command": ("command", None),
 }
 
 # Pulumi names Buldoz does not have, with the Buldoz way (12 § A7, § B9): a
@@ -95,7 +97,10 @@ _PULUMI_ONLY = {
     "CustomResource": "resource classes come from the registry: buldoz.providers.<ns>.<service>.<Type>",
     "ProviderResource": "use buldoz.providers.<ns>.Provider(...)",
     "InvokeOptions": "lookups take provider= directly: buldoz.lookup(kind, args, provider=...)",
-    "dynamic": "dynamic providers are not supported (12 § B9)",
+    "dynamic": "Buldoz has no dynamic providers: write a project provider — a project.Resource class next to the "
+               "program, declared in buldoz.toml ([providers] hooks = { project = \"providers/hooks\" }), run by "
+               "the engine with create/read/update/delete and pinned by its code fingerprint (19, 12 § B9); "
+               "to run a command, buldoz.command.Command",
     "automation": "the Automation API is not supported: drive `bdz plan` / `bdz apply --json` instead (12 § B9)",
     "runtime": "Buldoz programs have no runtime module: synth runs the program once, values come from Output/Config",
     "get_organization": "Buldoz has no organization: stacks are named by buldoz.toml [project] stack",

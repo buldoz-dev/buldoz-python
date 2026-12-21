@@ -6,6 +6,8 @@ classes carry the 05 taxonomy."""
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from buldoz_core.hashing import digest
@@ -179,3 +181,61 @@ def test_string_annotations_resolve():
     # above already declares through string annotations.
     entry = project.compile_entry(Marker, "hooks")
     assert entry["schema"]["properties"]["note"] == {"type": "string"}
+
+
+class Runner(project.Resource):
+    """Fields named like operations, any-typed inputs and timeouts (PP4, bdz.Command's needs)."""
+
+    timeouts = {"create": "PT10M", "delete": "PT1M"}
+    create_before_destroy = False
+    create_command: project.Input[Any] = project.input(name="create")
+    delete_command: project.Input[Any] = project.input(name="delete", required=False)
+    run_id: project.Output[str] = project.output(identifier=True, name="id")
+
+    def create(self, desired, ctx): ...
+
+    def update(self, identifier, desired, prior, ctx): ...
+
+
+def test_property_names_any_type_and_timeouts():
+    entry = project.compile_entry(Runner, "cmd")
+    assert validator("registry-entry").is_valid(entry)
+    assert entry["schema"]["properties"]["create"] == {}  # any JSON value
+    assert entry["schema"]["required"] == ["create"]
+    assert entry["names"] == {"/create": "create", "/delete": "delete", "/id": "id"}
+    assert entry["identity"]["primary"] == [["id"]]
+    assert entry["timeouts"] == {"create": "PT10M", "delete": "PT1M"}
+    assert entry["cbd_default"] is False
+
+
+@pytest.mark.parametrize(("timeouts", "message"), [
+    ({"read": "PT1M"}, "timeouts maps create, update, delete"),
+    ({"create": "10 minutes"}, "ISO 8601"),
+])
+def test_bad_timeouts_are_refused(timeouts, message):
+    cls = type("Bad", (Runner,), {"timeouts": timeouts, "__module__": __name__})
+    with pytest.raises(project.ProjectError, match=message):
+        project.compile_entry(cls, "cmd")
+
+
+def test_an_operation_named_attribute_points_at_name():
+    class Clash(project.Resource):
+        delete: project.Input[str]
+        ident: project.Output[str] = project.output(identifier=True)
+
+        def create(self, desired, ctx): ...
+
+    with pytest.raises(project.ProjectError, match=r"project.input\(name='delete'\)"):
+        project.compile_entry(Clash, "cmd")
+
+
+def test_two_fields_with_one_name_are_refused():
+    class Twice(project.Resource):
+        a: project.Input[str] = project.input(name="b")
+        b: project.Input[str]
+        ident: project.Output[str] = project.output(identifier=True)
+
+        def create(self, desired, ctx): ...
+
+    with pytest.raises(project.ProjectError, match="two fields named 'b'"):
+        project.compile_entry(Twice, "cmd")

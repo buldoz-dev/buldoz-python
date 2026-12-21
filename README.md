@@ -23,7 +23,7 @@ generated from them, are MPL-2.0, see their NOTICE files).
 | `packages/buldoz-core` | `buldoz-core` | canonical JSON (RFC 8785), hashing, IR model and validation, naming, registry bundles |
 | `packages/buldoz-provider` | `buldoz-provider` | the provider SDK: go-plugin client/server, tfplugin5/6 + `buldoz.v1` extension stubs, registry-driven `Extension` and plain tfplugin6 surfaces (tfplugin5 too) over a cloud operation API, declared provider functions served on both (20), the permissions capability (18, proposal), provider installer, contract kit |
 | `examples/` | | example programs (S3 + SQS; a VPC component and a Lambda worker; two stacks wired by a `StackReference`), synthesized offline by the unit suite, run on Floci with `BULDOZ_EXAMPLES_FLOCI` ([examples/README.md](examples/README.md)) |
-| `docs/` | | [differences from Pulumi](docs/pulumi-differences.md) for program authors, people and models; the [developer-experience audit](docs/dx-audit.md) |
+| `docs/` | | [differences from Pulumi](docs/pulumi-differences.md) for program authors, people and models; [`bdz.Command`, project providers and migration notes](docs/command.md); the [developer-experience audit](docs/dx-audit.md) |
 | `conformance/` | | the engine suite's contract tests for buldoz-core (JCS, IR, registry bundles) |
 | `vendor/` | | byte-for-byte copies of the engine's contracts: protos, fake registry, test vectors (`SOURCES.json`) |
 
