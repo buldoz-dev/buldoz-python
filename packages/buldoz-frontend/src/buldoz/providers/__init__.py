@@ -38,7 +38,7 @@ def _build(ns: str) -> types.ModuleType:
     module = types.ModuleType(f"buldoz.providers.{ns}", f"Resources of the {ns} registry ({loaded.root}).")
     module.Provider = type("Provider", (Provider,), {"ns": ns, "__module__": module.__name__})
     services: dict[str, list[tuple[str, str]]] = {}
-    for type_name in loaded.index:
+    for type_name in loaded.types():  # function refs (20) are not classes
         service, cls = binding(type_name)
         if service is None:
             setattr(module, cls, _LazyType(type_name, loaded))

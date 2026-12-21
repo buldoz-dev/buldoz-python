@@ -11,6 +11,11 @@
   services, driven by the registry, over a cloud operation API the provider
   implements; ``errors.CloudError`` is how that API fails; ``tags``: tag
   property values.
+- ``functions``: a provider's declared functions (20), served on both
+  services (``CallFunctions``; ``GetFunctions`` / ``CallFunction``), and the
+  cty encoding of their values the engine's plain path shares.
+- ``tfplugin5``: tfplugin6 calls over a protocol-5 provider (the kit), and a
+  protocol-5 servicer over a tfplugin6 one (``v5_servicer``).
 - ``permissions``: the provider half of 18 (proposal): which operation-API
   calls each engine operation makes, ownership conditions, wire forms, the
   neutral evaluation of a document.

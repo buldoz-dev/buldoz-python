@@ -69,6 +69,15 @@ values like Terraform does (real cty unknowns in plans); the default
 ``PlainKit(..., protocol=5)`` drives a tfplugin5 provider through
 ``tfplugin5.V5Channel`` (most Terraform providers serve protocol 5 only).
 
+Functions (20 § Purity contract and kit checks): ``check_functions`` and
+``plain_check_functions`` run against a provider declaring functions, from
+the driver's ``function_entries()`` / ``function_vectors()`` /
+``function_refusals()`` and, for the cross-process and before-configure
+parts, its ``fresh_channel()``: the declarations agree with the bundle's
+entries (hashes; plain: signatures), every result is the same on a second
+call and on a fresh process, and refusals are deterministic ``Invalid``
+errors (plain: ``FunctionError``s).
+
 What the plain checks assume holds for any Terraform provider, not only for
 a buldoz.v1 provider's tfplugin6 surface (found driving hashicorp/aws,
 buldoz-aws tf-aws step 6): identity schemas are optional (tfplugin 5.10), so
@@ -106,7 +115,7 @@ from .gen.tfplugin6 import tfplugin6_pb2 as tf
 from .gen.tfplugin6 import tfplugin6_pb2_grpc as tf_grpc
 
 __all__ = ["CHECKS", "PLAIN_CHECKS", "CheckSkipped", "ContractViolation", "Driver", "Kit", "KitCleanupWarning", "PlainDriver",
-           "PlainKit", "Sample"]
+           "PlainKit", "Sample", "check_functions", "plain_check_functions"]
 
 HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 TAXONOMY = {
@@ -306,6 +315,15 @@ class Driver(Protocol):
     # optional ``global_pids: bool``: the provider's pids carry no backend
     # config part, so ``Describe.identity_config`` may be empty (a project
     # provider, 19 § Plan and apply semantics; default False).
+    # optional ``function_entries() -> Mapping[str, Mapping]``: the compiled
+    # function entries of the provider's bundle, by ref (20 § Function entry);
+    # ``function_vectors() -> Mapping[str, list[list]]``: argument lists each
+    # function is called with (at least one per function); optional
+    # ``function_refusals() -> Mapping[str, list[list]]``: out-of-range
+    # argument lists each must refuse; optional ``fresh_channel()``: a context
+    # manager yielding the channel of a new provider process, nothing asked or
+    # configured yet (the cross-process and before-configure checks). Default:
+    # no functions — a provider declaring some then fails ``check_functions``.
 
     def samples(self) -> dict[str, Sample]:
         """Roles: ``tagged`` (provider-assigned id, tag on create), ``late_tag``
@@ -824,6 +842,127 @@ def check_permissions(kit: Kit) -> None:
                         for r in checked.results), "check: a decision unspecified")
 
 
+# --------------------------------------------------------------------------- functions (20)
+
+
+def _function_hooks(driver: Any) -> tuple[dict[str, Any], dict[str, list[list[Any]]], dict[str, list[list[Any]]]]:
+    """The driver's ``function_entries()``, ``function_vectors()`` and
+    ``function_refusals()`` (each optional: none)."""
+    def hook(name: str) -> dict[str, Any]:
+        fn = getattr(driver, name, None)
+        return dict(fn() or {}) if fn is not None else {}
+    return hook("function_entries"), hook("function_vectors"), hook("function_refusals")
+
+
+def _function_calls(entries: dict[str, Any], vectors: dict[str, list[list[Any]]]) -> list[tuple[str, list[Any]]]:
+    calls = []
+    for ref in sorted(entries):
+        cases = vectors.get(ref) or []
+        require(cases, f"function {ref}: the driver gives no argument vector for it (function_vectors)")
+        calls += [(ref, list(args)) for args in cases]
+    return calls
+
+
+def _batch(stub: Any, calls: list[tuple[str, list[Any]]]) -> list[tuple[str, Any]]:
+    """One ``CallFunctions`` of ``calls``: per call, ``("value", JCS bytes)``
+    or ``("error", (class name, message))``, in the calls' order."""
+    from buldoz_core import canonicalize
+
+    from .functions import bare_name
+
+    request = pb.CallFunctionsRequest(calls=[
+        pb.CallFunctionsRequest.Call(call_id=i + 1, function=bare_name(ref), args=[_jv(a) for a in args])
+        for i, (ref, args) in enumerate(calls)])
+    response = stub.CallFunctions(request)
+    by_id: dict[int, Any] = {}
+    for result in response.results:
+        require(1 <= result.call_id <= len(calls), f"CallFunctions: unknown call_id {result.call_id}")
+        require(result.call_id not in by_id, f"CallFunctions: call_id {result.call_id} answered twice")
+        by_id[result.call_id] = result
+    out = []
+    for i, (ref, args) in enumerate(calls):
+        result = by_id.get(i + 1)
+        require(result is not None, f"function {ref}{tuple(args)}: no result (call_id {i + 1} not answered)")
+        if result.WhichOneof("result") == "error":
+            out.append(("error", (pb.Error.Class.Name(getattr(result.error, "class")), result.error.message)))
+        else:
+            require(result.WhichOneof("result") == "value", f"function {ref}{tuple(args)}: neither value nor error")
+            out.append(("value", canonicalize(_from_jv(result.value))))
+    return out
+
+
+def _schema_problem(schema: Any, value: Any) -> str | None:
+    from buldoz_core.schema import Validator
+
+    for error in Validator(dict(schema)).iter_errors(value) if schema else ():
+        return error.message
+    return None
+
+
+@_cleaning
+def check_functions(kit: Kit) -> None:
+    """20 § Purity contract and kit checks, extension: ``Describe.functions``
+    names exactly the driver's ``function_entries()`` with their entry
+    hashes; each function called with the driver's ``function_vectors()``
+    answers values of its return schema, byte-identical (JCS) when called
+    again — and, with the driver's ``fresh_channel()``, on a new process
+    asked nothing before (no credentials: served before any
+    ``UpdateCredentials``); each of ``function_refusals()`` is a
+    deterministic ``INVALID`` error, the same when repeated; a wrong arity is
+    ``INVALID``. A result carries no sensitivity mark by construction (a
+    plain ``JsonValue``). A provider declaring no function, with a driver
+    naming none, passes."""
+    import json as _json
+
+    from .functions import entry_hash
+
+    entries, vectors, refusals = _function_hooks(kit.driver)
+    calls = _function_calls(entries, vectors) if entries else []
+    first = None
+    fresh = getattr(kit.driver, "fresh_channel", None)
+    if fresh is not None and calls:
+        with fresh() as channel:  # nothing asked before: no Describe, no credentials
+            first = _batch(pb_grpc.ExtensionStub(channel), calls)
+    described = kit.stub.Describe(pb.DescribeRequest()).functions
+    require(set(described) == set(entries),
+            f"describe: functions {sorted(described)}, the bundle's entries {sorted(entries)} (function_entries)")
+    for ref, info in sorted(described.items()):
+        want = entry_hash(entries[ref])
+        require(info.registry_entry_hash == want, f"function {ref}: Describe serves registry_entry_hash "
+                f"{info.registry_entry_hash!r}, the bundle's entry is {want}")
+    if not calls:
+        return
+    once, again = _batch(kit.stub, calls), _batch(kit.stub, calls)
+    for (ref, args), a, b in zip(calls, once, again, strict=True):
+        require(a[0] == "value", f"function {ref}{tuple(args)}: refused a valid call: {a[1]}")
+        require(a == b, f"function {ref}{tuple(args)}: not pure: {a[1]!r} then {b[1]!r}")
+        problem = _schema_problem(entries[ref]["return"]["schema"], _json.loads(a[1]))
+        require(problem is None, f"function {ref}{tuple(args)}: the result fails the return schema: {problem}")
+    if first is not None:
+        for (ref, args), a, b in zip(calls, first, once, strict=True):
+            require(a == b, f"function {ref}{tuple(args)}: not pure across processes: {a[1]!r} on a fresh "
+                    f"process, {b[1]!r} here" if a[0] == "value" else
+                    f"function {ref}{tuple(args)}: refused on a fresh process, before any credentials: {a[1]}")
+    arity = []  # one argument too many (fixed arity), one too few (variadic): refused
+    for ref in sorted(entries):
+        params = entries[ref].get("params") or []
+        variadic = bool(params) and bool(params[-1].get("variadic"))
+        if not variadic:
+            arity.append((ref, [None] * (len(params) + 1)))
+        elif len(params) > 1:
+            arity.append((ref, [None] * (len(params) - 2)))
+    bad = [(ref, list(args)) for ref in sorted(refusals) for args in refusals[ref]]
+    for case, batch in ((bad, "refusal"), (arity, "arity")):
+        if not case:
+            continue
+        once, again = _batch(kit.stub, case), _batch(kit.stub, case)
+        for (ref, args), a, b in zip(case, once, again, strict=True):
+            require(a[0] == "error" and a[1][0] == "INVALID",
+                    f"function {ref}{tuple(args)}: {'out-of-range arguments' if batch == 'refusal' else 'a wrong arity'}"
+                    f" must be an INVALID error, got {a[0]} {a[1]!r}")
+            require(a == b, f"function {ref}{tuple(args)}: refusal not deterministic: {a[1]!r} then {b[1]!r}")
+
+
 CHECKS: list[Callable[[Kit], None]] = [
     check_describe,
     check_whoami,
@@ -837,6 +976,7 @@ CHECKS: list[Callable[[Kit], None]] = [
     check_update_and_delete,
     check_error_classes,
     check_permissions,
+    check_functions,
 ]
 
 
@@ -876,6 +1016,7 @@ class PlainKit(_Throttling):
                               once=frozenset({"ApplyResourceChange"}))
         self.driver = driver
         self.encoding = encoding
+        self.protocol = protocol
         self._schema: Any = None
         self._identity_schemas: Any = None
         self._made: list[tuple[str, dict[str, Any]]] = []  # (tf type, state) of what is to delete
@@ -1275,6 +1416,99 @@ def plain_check_identity_data_source(kit: PlainKit) -> None:
         require(state.get(key) == value, f"identity data source: {key} = {state.get(key)!r}, want {value!r}")
 
 
+def _tf_types(fn: Any) -> tuple[list[cty.Type], cty.Type | None, cty.Type]:
+    """(parameter types, variadic type or None, return type) of a tfplugin ``Function``."""
+    variadic = cty.parse_type(fn.variadic_parameter.type) if fn.HasField("variadic_parameter") else None
+    return [cty.parse_type(p.type) for p in fn.parameters], variadic, cty.parse_type(getattr(fn, "return").type)
+
+
+def _plain_calls(stub: Any, declared: Any, calls: list[tuple[str, list[Any]]]) -> list[tuple[str, Any]]:
+    """``CallFunction`` per call, arguments in msgpack typed by the provider's
+    own signature (as Terraform sends them): ``("value", JCS bytes)`` or
+    ``("error", text)``."""
+    from buldoz_core import canonicalize
+
+    from .functions import bare_name, jsonable
+
+    out = []
+    for ref, args in calls:
+        name = bare_name(ref)
+        require(name in declared, f"function {ref}: not in GetFunctions")
+        params, variadic, returns = _tf_types(declared[name])
+        types = [params[i] if i < len(params) else (variadic or cty.DYNAMIC) for i in range(len(args))]
+        response = stub.CallFunction(tf.CallFunction.Request(name=name, arguments=[
+            tf.DynamicValue(msgpack=cty.encode_msgpack(a, t)) for a, t in zip(args, types, strict=True)]))
+        if response.HasField("error") and response.error.text:
+            out.append(("error", response.error.text))
+        else:
+            value = cty.decode_msgpack(response.result.msgpack, returns) if response.result.msgpack else None
+            out.append(("value", canonicalize(jsonable(value))))
+    return out
+
+
+@_cleaning
+def plain_check_functions(kit: PlainKit) -> None:
+    """20 § Purity contract and kit checks, plain: ``GetFunctions`` names
+    exactly the driver's ``function_entries()`` (bare names) with their
+    signatures (parameter names, types, nullability, variadic parameter,
+    return type); ``CallFunction`` over each of ``function_vectors()`` (msgpack
+    typed by the provider's signature, as Terraform sends them) answers
+    values of the return schema, byte-identical (JCS) when called again —
+    and, with the driver's ``fresh_channel()``, on a new process never
+    configured (served before ``ConfigureProvider``); each of
+    ``function_refusals()`` is a ``FunctionError``, the same text when
+    repeated. A provider declaring no function, with a driver naming none,
+    passes."""
+    import json as _json
+
+    from .functions import bare_name, tf_function
+
+    entries, vectors, refusals = _function_hooks(kit.driver)
+    calls = _function_calls(entries, vectors) if entries else []
+    first = None
+    fresh = getattr(kit.driver, "fresh_channel", None)
+    if fresh is not None and calls:
+        with fresh() as channel:  # never configured: GetFunctions, then the calls
+            other = PlainKit(channel, kit.driver, protocol=kit.protocol)
+            first = _plain_calls(other.stub, other.stub.GetFunctions(tf.GetFunctions.Request()).functions, calls)
+    declared = kit.stub.GetFunctions(tf.GetFunctions.Request()).functions
+    want = {bare_name(ref): ref for ref in entries}
+    require(set(declared) == set(want),
+            f"GetFunctions: {sorted(declared)}, the bundle's entries {sorted(want)} (function_entries)")
+    for name, ref in sorted(want.items()):
+        got, expected = declared[name], tf_function(entries[ref], tf)
+        require([(p.name, cty.parse_type(p.type), p.allow_null_value) for p in got.parameters] ==
+                [(p.name, cty.parse_type(p.type), p.allow_null_value) for p in expected.parameters],
+                f"function {ref}: GetFunctions parameters differ from the bundle's entry")
+        require(got.HasField("variadic_parameter") == expected.HasField("variadic_parameter") and (
+            not got.HasField("variadic_parameter") or
+            (got.variadic_parameter.name, cty.parse_type(got.variadic_parameter.type)) ==
+            (expected.variadic_parameter.name, cty.parse_type(expected.variadic_parameter.type))),
+            f"function {ref}: GetFunctions variadic parameter differs from the bundle's entry")
+        require(cty.parse_type(getattr(got, "return").type) == cty.parse_type(getattr(expected, "return").type),
+                f"function {ref}: GetFunctions return type differs from the bundle's entry")
+    if not calls:
+        return
+    once, again = _plain_calls(kit.stub, declared, calls), _plain_calls(kit.stub, declared, calls)
+    for (ref, args), a, b in zip(calls, once, again, strict=True):
+        require(a[0] == "value", f"function {ref}{tuple(args)}: refused a valid call: {a[1]}")
+        require(a == b, f"function {ref}{tuple(args)}: not pure: {a[1]!r} then {b[1]!r}")
+        problem = _schema_problem(entries[ref]["return"]["schema"], _json.loads(a[1]))
+        require(problem is None, f"function {ref}{tuple(args)}: the result fails the return schema: {problem}")
+    if first is not None:
+        for (ref, args), a, b in zip(calls, first, once, strict=True):
+            require(a == b, f"function {ref}{tuple(args)}: not pure across processes: {a[1]!r} on a fresh "
+                    f"process, {b[1]!r} here" if a[0] == "value" else
+                    f"function {ref}{tuple(args)}: refused before ConfigureProvider: {a[1]}")
+    bad = [(ref, list(args)) for ref in sorted(refusals) for args in refusals[ref]]
+    if bad:
+        once, again = _plain_calls(kit.stub, declared, bad), _plain_calls(kit.stub, declared, bad)
+        for (ref, args), a, b in zip(bad, once, again, strict=True):
+            require(a[0] == "error", f"function {ref}{tuple(args)}: out-of-range arguments must be a FunctionError, "
+                    f"got {a[1]!r}")
+            require(a == b, f"function {ref}{tuple(args)}: refusal not deterministic: {a[1]!r} then {b[1]!r}")
+
+
 PLAIN_CHECKS: list[Callable[[PlainKit], None]] = [
     plain_check_schema,
     plain_check_configure,
@@ -1286,4 +1520,5 @@ PLAIN_CHECKS: list[Callable[[PlainKit], None]] = [
     plain_check_secrets,
     plain_check_fault_diagnostics,
     plain_check_identity_data_source,
+    plain_check_functions,
 ]

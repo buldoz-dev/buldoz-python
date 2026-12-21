@@ -22,6 +22,11 @@ response uses the encoding of the request's values:
 A resource's state always carries **every** schema attribute (``null`` when
 unset), as Terraform expects. ``ApplyResourceChange`` fills planned unknowns in.
 
+Functions (20): ``GetFunctions`` and ``CallFunction`` serve the provider's
+declared functions (``functions=``, a ``functions.Functions``), before and
+without ``ConfigureProvider``; ``GetProviderSchema`` and ``GetMetadata``
+list them too.
+
 Unlike the Extension service, ApplyResourceChange **blocks until done**: it
 polls the cloud's LROs itself, creates then tags in one call for types
 without tag-on-create, and runs every composite step in one call (05 §
@@ -44,6 +49,7 @@ from typing import Any
 from . import cty
 from .errors import CloudError
 from .extension import CloudClient
+from .functions import Function, Functions
 from .gen.tfplugin6 import tfplugin6_pb2 as tf
 from .gen.tfplugin6 import tfplugin6_pb2_grpc as tf_grpc
 from .registry import Registry, TypeSpec, strip_paths, values_at
@@ -317,8 +323,11 @@ class Provider(tf_grpc.ProviderServicer):
     def tf_name(type_name: str) -> str:
         return tf_type_name(type_name)
 
-    def __init__(self, registry: Registry):
+    def __init__(self, registry: Registry, functions: Functions | None = None):
         self._registry = registry
+        # 20: the functions the provider declares (GetFunctions, CallFunction:
+        # served before and without ConfigureProvider, as Terraform calls them)
+        self.functions = functions
         self._instance: dict[str, Any] | None = None  # set by ConfigureProvider
         self._credentials: dict[str, Any] | None = None  # ConfigureProvider's ``credentials`` (step 17)
         # Terraform name → spec, loaded on first use: a provider of thousands of
@@ -430,6 +439,8 @@ class Provider(tf_grpc.ProviderServicer):
             resources=[tf.GetMetadata.ResourceMetadata(type_name=n) for n in sorted(self._by_tf)],
             data_sources=[tf.GetMetadata.DataSourceMetadata(type_name=self.identity_data_source)],
             list_resources=[tf.GetMetadata.ListResourceMetadata(type_name=n) for n in listable],
+            functions=[tf.GetMetadata.FunctionMetadata(name=n) for n in (self.functions.tf_functions(tf) if
+                                                                          self.functions else {})],
         )
 
     def GetProviderSchema(self, request, context):  # noqa: N802
@@ -441,7 +452,27 @@ class Provider(tf_grpc.ProviderServicer):
             data_source_schemas={self.identity_data_source: _data_source_schema()},
             list_resource_schemas={n: _list_schema() for n in sorted(listable)},
             server_capabilities=tf.ServerCapabilities(get_provider_schema_optional=True),
+            functions=self.functions.tf_functions(tf) if self.functions else {},
         )
+
+    # -- functions (20) ----------------------------------------------------------------
+
+    def call_function(self, function: Function, args: list[Any]) -> Any:
+        """Run one checked call (hook, as ``Extension.call_function``)."""
+        return function.implementation(*args)
+
+    def GetFunctions(self, request, context):  # noqa: N802
+        """The declared functions' signatures by bare name (the kind is the
+        process, 20 § Wire protocol); none: an empty answer."""
+        return tf.GetFunctions.Response(functions=self.functions.tf_functions(tf) if self.functions else {})
+
+    def CallFunction(self, request, context):  # noqa: N802
+        """20 § Plain mapping row: one call, msgpack arguments typed by the
+        signature; served before and without ConfigureProvider."""
+        if not self.functions:
+            return tf.CallFunction.Response(error=tf.FunctionError(text=f"no function {request.name!r}: this "
+                                                                        "provider declares none"))
+        return self.functions.serve_call(request, tf, self.call_function)
 
     def GetResourceIdentitySchemas(self, request, context):  # noqa: N802
         return tf.GetResourceIdentitySchemas.Response(
