@@ -164,10 +164,12 @@ class DescribeResponse(_message.Message):
     def __init__(self, kind: _Optional[str] = ..., contract: _Optional[int] = ..., config_schema: _Optional[_Union[JsonValue, _Mapping]] = ..., identity_config: _Optional[_Iterable[str]] = ..., types: _Optional[_Mapping[str, TypeInfo]] = ..., capabilities: _Optional[_Union[Capabilities, _Mapping]] = ..., ownership_codec: _Optional[_Union[OwnershipCodec, _Mapping]] = ..., pid_format: _Optional[str] = ..., concurrency: _Optional[_Union[Concurrency, _Mapping]] = ...) -> None: ...
 
 class TypeInfo(_message.Message):
-    __slots__ = ("registry_entry_hash",)
+    __slots__ = ("registry_entry_hash", "entry")
     REGISTRY_ENTRY_HASH_FIELD_NUMBER: _ClassVar[int]
+    ENTRY_FIELD_NUMBER: _ClassVar[int]
     registry_entry_hash: str
-    def __init__(self, registry_entry_hash: _Optional[str] = ...) -> None: ...
+    entry: JsonValue
+    def __init__(self, registry_entry_hash: _Optional[str] = ..., entry: _Optional[_Union[JsonValue, _Mapping]] = ...) -> None: ...
 
 class Capabilities(_message.Message):
     __slots__ = ("events", "lro", "unowned_since", "put_secret", "sink_schemes", "kek_schemes", "owned_types", "permissions")

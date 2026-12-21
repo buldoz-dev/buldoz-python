@@ -12,7 +12,12 @@ dependencies = [
     "cryptography>=44",
     # cty msgpack DynamicValues (buldoz_provider.cty); 1.1 adds Python 3.13 wheels.
     "msgpack>=1.1",
+    # Registry bundles and entry hashing (buldoz_provider.registry, .host).
+    "buldoz-core",
 ]
+
+[tool.uv.sources]
+buldoz-core = { workspace = true }
 
 [build-system]
 requires = ["hatchling>=1.25"]
