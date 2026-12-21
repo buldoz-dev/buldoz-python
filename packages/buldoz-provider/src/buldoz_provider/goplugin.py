@@ -447,10 +447,14 @@ def launch(
     timeout: float = 30.0,
     socket_dir: str | None = None,
     stderr_min_level: str = STDERR_MIN_LEVEL,
+    on_stderr: Callable[[str], None] | None = None,
 ) -> PluginClient:
     """Start a plugin and complete the go-plugin handshake (client side).
     ``stderr_min_level``: log lines below it are drained but not kept in
-    ``stderr_tail`` (``keep_stderr_line``)."""
+    ``stderr_tail`` (``keep_stderr_line``). ``on_stderr(line)``: called with
+    every stderr line as it arrives, whatever its level (from the draining
+    thread; an exception it raises is ignored) — a project provider's worker
+    output becomes the engine's log lines (19 § The worker)."""
     if stderr_min_level not in _LEVELS:
         raise ValueError(f"stderr_min_level must be one of {', '.join(_LEVELS)}")
     versions = sorted(set(versions))
@@ -474,7 +478,8 @@ def launch(
         list(command), env=child_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
     try:
-        return _handshake(process, versions, auto_mtls, client_cert, client_key, timeout, stderr_min_level)
+        return _handshake(process, versions, auto_mtls, client_cert, client_key, timeout, stderr_min_level,
+                          on_stderr)
     except BaseException as exc:  # never leave the plugin running behind a failed launch
         if process.poll() is None:
             process.kill()
@@ -511,7 +516,8 @@ def keep_stderr_line(line: str, min_level: str = STDERR_MIN_LEVEL) -> str | None
 
 
 def _handshake(process: subprocess.Popen, versions: list[int], auto_mtls: bool, client_cert: bytes | None,
-               client_key: bytes | None, timeout: float, stderr_min_level: str = STDERR_MIN_LEVEL) -> PluginClient:
+               client_key: bytes | None, timeout: float, stderr_min_level: str = STDERR_MIN_LEVEL,
+               on_stderr: Callable[[str], None] | None = None) -> PluginClient:
     stderr_tail: deque = deque(maxlen=STDERR_TAIL_LINES)
     dropped = [0]
     lines: queue.Queue[str | None] = queue.Queue()
@@ -524,7 +530,13 @@ def _handshake(process: subprocess.Popen, versions: list[int], auto_mtls: bool, 
     def pump_stderr() -> None:
         # drains everything (a full pipe would block the plugin); keeps a bounded, filtered tail
         for raw in process.stderr:  # type: ignore[union-attr]
-            kept = keep_stderr_line(raw.decode("utf-8", "replace"), stderr_min_level)
+            text = raw.decode("utf-8", "replace")
+            if on_stderr is not None:
+                try:
+                    on_stderr(text)
+                except Exception:  # noqa: BLE001 - the pipe must keep draining
+                    pass
+            kept = keep_stderr_line(text, stderr_min_level)
             if kept is None:
                 dropped[0] += 1
             else:
