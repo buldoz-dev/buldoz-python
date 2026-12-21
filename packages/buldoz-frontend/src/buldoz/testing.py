@@ -5,8 +5,11 @@
                registries={"fake": "path/to/bundle"})
     assert ir["resources"][0]["properties"]["Name"] == "test-orders"
 
-No engine, no sandbox, no network: lookups are answered from the given lock
-file only (a miss raises ``RpcError("LockMiss")``), ``known`` values and other
+No engine, no sandbox, no network: lookups — and the provider-function
+results the program inspects (``fn:`` entries, 20) — are answered from the
+given lock file only (a miss raises ``RpcError("LockMiss")``); the built-in
+``buldoz`` functions bundle (``buldoz.fn.*``) is the copy shipped in this
+package, unless ``registries`` names one. ``known`` values and other
 stacks' values come from the arguments, autonames stay unresolved. The IR is
 validated (shape + graph, 01) and returned as a dict.
 
@@ -54,7 +57,9 @@ class _InProcessChannel:
         return None
 
     def _lookup(self, params: dict[str, Any]) -> dict[str, Any]:
-        kind = params["kind"] if params["kind"].startswith("lookup:") else f"lookup:{params['kind']}"
+        kind = params["kind"]
+        if not kind.startswith(("lookup:", "fn:")):  # fn: a function result the program inspects (20)
+            kind = f"lookup:{kind}"
         for key, entry in sorted(self.lock.get("entries", {}).items()):
             if entry.get("kind") == kind and entry.get("args") == params.get("args", {}):
                 return {"value": entry["value"], "lock_key": key}
@@ -151,6 +156,10 @@ def synth(
         if ns in (code or {}):
             hello["registries"][ns]["code"] = [str((entry_path.parent / d).resolve())
                                                for d in code[ns]]  # type: ignore[index]
+    if "buldoz" not in hello["registries"]:  # 20: the built-in functions bundle, as the engine sends it
+        builtin = Path(__file__).with_name("_builtin_registry")
+        root_hash = json.loads((builtin / "manifest.json").read_text("utf-8"))["root"]
+        hello["registries"]["buldoz"] = {"root": root_hash, "path": str(builtin)}
     lock_data = json.loads(Path(lock).read_text("utf-8")) if lock else {"entries": {}}
     channel = _InProcessChannel(hello=hello, lock=lock_data, known=known or {}, stacks=stacks or {},
                                 answers=answers)

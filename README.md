@@ -19,7 +19,7 @@ generated from them, are MPL-2.0, see their NOTICE files).
 
 | Path | Package | What |
 |---|---|---|
-| `packages/buldoz-frontend` | `buldoz` | the user-facing front-end (12) and the synth runtime it runs in (06); `python -m buldoz.stubs` writes the `.pyi` stubs of `bdz sdk stubs` |
+| `packages/buldoz-frontend` | `buldoz` | the user-facing front-end (12) and the synth runtime it runs in (06); provider functions `ns.fn.*` and the built-in `buldoz.fn.*` (20; `_builtin_registry/` is a copy of the engine's built-in bundle, for `buldoz.testing`); `python -m buldoz.stubs` writes the `.pyi` stubs of `bdz sdk stubs` |
 | `packages/buldoz-core` | `buldoz-core` | canonical JSON (RFC 8785), hashing, IR model and validation, naming, registry bundles |
 | `packages/buldoz-provider` | `buldoz-provider` | the provider SDK: go-plugin client/server, tfplugin5/6 + `buldoz.v1` extension stubs, registry-driven `Extension` and plain tfplugin6 surfaces (tfplugin5 too) over a cloud operation API, declared provider functions served on both (20), the permissions capability (18, proposal), provider installer, contract kit |
 | `examples/` | | example programs (S3 + SQS; a VPC component and a Lambda worker; two stacks wired by a `StackReference`), synthesized offline by the unit suite, run on Floci with `BULDOZ_EXAMPLES_FLOCI` ([examples/README.md](examples/README.md)) |

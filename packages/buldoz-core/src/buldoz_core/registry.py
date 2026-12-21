@@ -58,6 +58,7 @@ class RegistryError(ValidationFailed):
     registry.root_mismatch       root != hash(index), or != the pinned root
     registry.index_invalid       index.json malformed or not stored as JCS bytes
     registry.unknown_type        the type is not in the index
+    registry.unknown_function    the function ref is not in the index (20)
     registry.entry_missing       types/<hex>.json absent
     registry.entry_hash_mismatch entry content does not match its index hash
     registry.entry_invalid       entry fails registry-entry.schema.json
@@ -168,6 +169,30 @@ class Bundle:
     def functions(self) -> list[str]:
         """The function refs of the index, sorted (20 § Function entry)."""
         return sorted(k for k in self.index if is_function_ref(k))
+
+    def function_entry(self, ref: str) -> dict[str, Any]:
+        """The compiled entry of function ``ref`` (``functions/<hex>.json``,
+        20 § Function entry), its hash checked against the index. Shape only:
+        the engine validates function entries against function-entry.schema.json
+        (``bdz sdk stubs`` and front-ends read signatures, nothing more)."""
+        expected = self.index.get(ref)
+        if expected is None or not is_function_ref(ref):
+            raise RegistryError.one("registry.unknown_function",
+                                    f"{ref!r} is not a function in registry {self.ns}@{self.version}")
+        file = self.path / "functions" / f"{_hex(expected)}.json"
+        try:
+            raw = file.read_bytes()
+        except FileNotFoundError:
+            raise RegistryError.one("registry.entry_missing", f"{file} is missing") from None
+        try:
+            entry = json.loads(raw)
+        except ValueError as exc:
+            raise RegistryError.one("registry.entry_hash_mismatch", f"{ref}: {file} is not JSON ({exc})") from None
+        if digest_bytes(raw) != expected and digest(entry) != expected:
+            raise RegistryError.one("registry.entry_hash_mismatch", f"{ref}: entry hash {digest(entry)} != index {expected}")
+        if not isinstance(entry, dict) or entry.get("function") != ref or not isinstance(entry.get("params"), list):
+            raise RegistryError.one("registry.entry_invalid", f"{ref}: not a function entry for {ref!r}")
+        return entry
 
     def __contains__(self, type_name: str) -> bool:
         return type_name in self.index

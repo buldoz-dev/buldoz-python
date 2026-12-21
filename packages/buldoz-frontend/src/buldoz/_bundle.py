@@ -87,6 +87,15 @@ class Bundle:
                 cached = self._entries[type_name] = json.load(f)
         return cached
 
+    def function_entry(self, ref: str) -> dict[str, Any]:
+        """A function's entry (``functions/<hex>.json``, 20), read once."""
+        cached = self._entries.get(ref)
+        if cached is None:
+            entry_hash = self.index[ref]
+            with open(os.path.join(self.path, "functions", entry_hash.split(":", 1)[1] + ".json"), "rb") as f:
+                cached = self._entries[ref] = json.load(f)
+        return cached
+
 
 @cache
 def _open(ns: str, root: str, path: str) -> Bundle:
