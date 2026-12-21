@@ -18,7 +18,7 @@ from typing import Any
 
 from ._program import BuldozError
 
-__all__ = ["bundle", "is_project"]
+__all__ = ["backend_defaults", "bundle", "is_project"]
 
 
 def is_project(ns: str) -> bool:
@@ -41,6 +41,14 @@ class Bundle:
         with open(os.path.join(path, "index.json"), "rb") as f:
             self.index: dict[str, str] = json.load(f)
         self._entries: dict[str, dict[str, Any]] = {}
+        self._manifest: dict[str, Any] | None = None
+
+    @property
+    def manifest(self) -> dict[str, Any]:
+        if self._manifest is None:
+            with open(os.path.join(self.path, "manifest.json"), "rb") as f:
+                self._manifest = json.load(f)
+        return self._manifest
 
     def types(self) -> list[str]:
         return sorted(self.index)
@@ -57,6 +65,28 @@ class Bundle:
 @cache
 def _open(ns: str, root: str, path: str) -> Bundle:
     return Bundle(ns, root, path)
+
+
+def backend_defaults(ns: str) -> dict[str, Any]:
+    """The backend config a provider of ``ns`` gets for the keys the program
+    does not set (12 § B6): the bundle manifest's ``backend_defaults`` (11 §
+    Build output, buldoz#40). A bundle without them gives none, except
+    ``partition: aws`` for ``aws`` (bundles built before the key); never the
+    namespace (a ``tfaws`` backend got ``partition: "tfaws"``). A project
+    provider's backend config stays ``{}`` (19)."""
+    from .synth import runtime
+
+    legacy = {"partition": "aws"} if ns == "aws" else {}
+    try:
+        spec = (runtime.hello().get("registries") or {}).get(ns) or {}
+    except runtime.NotInSynth:  # a Provider built outside synth (unit tests)
+        return legacy
+    if spec.get("project"):
+        return {}
+    if not spec.get("path"):
+        return legacy
+    declared = _open(ns, spec.get("root", ""), spec["path"]).manifest.get("backend_defaults")
+    return dict(declared) if isinstance(declared, dict) else legacy
 
 
 def bundle(ns: str) -> Bundle:
