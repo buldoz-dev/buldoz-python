@@ -158,3 +158,42 @@ def test_import_accepts_an_equivalent_spelling_only_through_the_driver_hook():
     assert _same_value(Sorting(), "AWS::IAM::Role", "assume_role_policy_document", iam, ours)
     other = {"Statement": [{"Principal": {"Service": ["ec2"]}}]}
     assert not _same_value(Sorting(), "AWS::IAM::Role", "assume_role_policy_document", other, ours)
+
+
+def test_a_role_the_driver_cannot_serve_skips_the_check():
+    """A project provider (19 § Conformance) has no late tag, derived identity
+    or LRO: a driver declaring its ``roles`` gets ``CheckSkipped`` for the
+    checks needing another one; without ``roles`` a missing sample still
+    fails the check. ``global_pids`` lets ``identity_config`` be empty."""
+    import pytest
+
+    driver = SimpleNamespace(backend_id="b", config={}, store_id="s", roles={"tagged"},
+                             samples=lambda: {"tagged": Sample(type="ns:T", desired=lambda s: {})})
+    kit = Kit.__new__(Kit)
+    kit.driver = driver
+    with pytest.raises(contract_kit.CheckSkipped, match="'lro'"):
+        kit.sample("lro")
+    assert kit.sample("tagged").type == "ns:T"
+    del driver.roles
+    with pytest.raises(contract_kit.ContractViolation, match="no 'lro' sample"):
+        kit.sample("lro")
+
+
+def test_global_pids_allow_an_empty_identity_config():
+    import pytest
+
+    class Describing:
+        def Describe(self, request):  # noqa: N802
+            return pb.DescribeResponse(
+                kind="ns", contract=1, types={"ns:T": pb.TypeInfo(registry_entry_hash="sha256:" + "0" * 64)},
+                config_schema=jv({"type": "object"}), concurrency=pb.Concurrency(max_inflight=1),
+                ownership_codec=pb.OwnershipCodec(keys=pb.OwnershipCodec.Keys(managed_by="m", stack="s",
+                                                                               address="a"), value_max=1))
+
+    kit = Kit.__new__(Kit)
+    kit.stub, kit._made = Describing(), {}
+    kit.driver = SimpleNamespace(global_pids=True)
+    contract_kit.check_describe(kit)
+    kit.driver = SimpleNamespace()
+    with pytest.raises(contract_kit.ContractViolation, match="identity_config is empty"):
+        contract_kit.check_describe(kit)

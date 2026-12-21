@@ -105,7 +105,7 @@ from .gen.buldoz.v1 import extension_pb2_grpc as pb_grpc
 from .gen.tfplugin6 import tfplugin6_pb2 as tf
 from .gen.tfplugin6 import tfplugin6_pb2_grpc as tf_grpc
 
-__all__ = ["CHECKS", "PLAIN_CHECKS", "ContractViolation", "Driver", "Kit", "KitCleanupWarning", "PlainDriver",
+__all__ = ["CHECKS", "PLAIN_CHECKS", "CheckSkipped", "ContractViolation", "Driver", "Kit", "KitCleanupWarning", "PlainDriver",
            "PlainKit", "Sample"]
 
 HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -127,6 +127,13 @@ _TRANSIENT_DIAGNOSTIC = re.compile(r"^Transient:")
 
 class ContractViolation(AssertionError):
     pass
+
+
+class CheckSkipped(Exception):
+    """The check needs a sample role the driver declares it cannot serve
+    (``Driver.roles``): a project provider has no late tag, derived identity
+    or long-running operation (19 § Conformance). Never raised for a driver
+    without ``roles``: every role is then required."""
 
 
 class KitCleanupWarning(UserWarning):
@@ -293,6 +300,12 @@ class Driver(Protocol):
     # optional ``call_count() -> int``: how many cloud calls the provider has made
     # so far, for ``check_permissions`` to tell that the pure permissions RPCs
     # make none (default: not checked).
+    # optional ``roles: set[str]``: the sample roles the provider can serve at
+    # all; a check needing another one raises ``CheckSkipped`` (default: every
+    # role is required, a missing sample is a violation).
+    # optional ``global_pids: bool``: the provider's pids carry no backend
+    # config part, so ``Describe.identity_config`` may be empty (a project
+    # provider, 19 § Plan and apply semantics; default False).
 
     def samples(self) -> dict[str, Sample]:
         """Roles: ``tagged`` (provider-assigned id, tag on create), ``late_tag``
@@ -403,6 +416,9 @@ class Kit(_Throttling):
         return {keys.managed_by: self.driver.store_id, keys.stack: stack, keys.address: address}
 
     def sample(self, role: str) -> Sample:
+        roles = getattr(self.driver, "roles", None)
+        if roles is not None and role not in roles:
+            raise CheckSkipped(f"the provider serves no {role!r} sample (driver roles: {sorted(roles)})")
         sample = self.driver.samples().get(role)
         require(sample is not None, f"driver provides no {role!r} sample")
         return sample
@@ -528,7 +544,7 @@ def check_describe(kit: Kit) -> None:
     d = kit.stub.Describe(pb.DescribeRequest())
     require(d.kind, "describe: empty kind")
     require(d.contract >= 1, "describe: contract major must be >= 1")
-    require(d.identity_config, "describe: identity_config is empty")
+    require(d.identity_config or getattr(kit.driver, "global_pids", False), "describe: identity_config is empty")
     require(d.types, "describe: no types")
     for name, info in d.types.items():
         require(":" in name, f"describe: type {name!r} is not namespaced")
@@ -593,6 +609,8 @@ def check_identify_plan(kit: Kit) -> None:
     r = kit.identify(tagged.type, pb.IdentifyRequest.PLAN, desired=_jv(tagged.desired("x")))
     require(r.WhichOneof("result") == "unknown_until_create",
             f"identify plan: provider-assigned identity must be unknown_until_create, got {r.WhichOneof('result')}")
+    if "derived" not in getattr(kit.driver, "roles", {"derived"}):
+        return  # no derived identity (a project provider): the provider-assigned half is the check
     derived = kit.sample("derived")
     desired = derived.desired(uuid.uuid4().hex[:8])
     r = kit.identify(derived.type, pb.IdentifyRequest.PLAN, desired=_jv(desired))
