@@ -1,7 +1,8 @@
-"""The project-provider authoring surface (19 § Authoring, PP1): declared
+"""The project-provider authoring surface (19 § Authoring, PP1/PP2): declared
 ``project.Resource`` classes compile into valid registry entries — the
-not-observable flag, create_only without ``update``, per-property metadata —
-deterministically."""
+not-observable flag, create_only without ``update``, per-property metadata,
+``schema_version``, ``tags`` ownership — deterministically; the error
+classes carry the 05 taxonomy."""
 
 from __future__ import annotations
 
@@ -53,6 +54,64 @@ def test_compiled_entry_is_a_valid_registry_entry():
     assert entry["properties"] == {"/retries": {"default": 3}, "/token": {"sensitive": True}}
     assert entry["create_only"] == [["pinned"]]  # update exists: only the flagged input
     assert entry["description"] == "A webhook registered on the internal hooks API."
+    assert entry["schema_version"] == 2  # 19 § State: the engine upgrades older rows
+    assert project.compile_entry(Marker, "hooks")["schema_version"] == 1
+
+
+class Tagged(project.Resource):
+    ownership = "tags"
+    name: project.Input[str]
+    labels: project.Input[dict] = project.input(required=False, tags=True)
+    tagged_id: project.Output[str] = project.output(identifier=True)
+
+    def create(self, desired, ctx): ...
+
+    def read(self, identifier, ctx): ...
+
+    def list(self, ctx): ...
+
+
+def test_tags_ownership_compiles_to_by_owner_observe():
+    entry = project.compile_entry(Tagged, "hooks")
+    assert not list(validator("registry-entry").iter_errors(entry))
+    assert entry["ownership"] == {"strategy": "tags", "tag_property": [["labels"][0]], "tag_format": "map",
+                                  "tag_on_create": True, "tag_api": "inline", "idempotency": "none"}
+    assert entry["observe"]["selectors"] == ["by_ids", "by_owner"] and entry["observe"]["bulk"] is True
+    assert "labels" in entry["schema"]["properties"] and entry["schema"]["properties"]["labels"]["type"] == "object"
+
+
+@pytest.mark.parametrize(
+    ("attrs", "message"),
+    [
+        ({"ownership": "markers"}, "ownership is"),
+        ({"ownership": "tags", "list": None}, r"needs read\(\) and list\(\)"),
+        ({"ownership": "state_only"}, "tags=True needs ownership"),
+    ],
+)
+def test_tags_ownership_errors(attrs, message):
+    namespace = {"__annotations__": dict(Tagged.__annotations__), "labels": project.input(tags=True),
+                 "tagged_id": project.output(identifier=True), "create": Tagged.create, "read": Tagged.read,
+                 "list": Tagged.list, **attrs}
+    cls = type("Bad", (project.Resource,), namespace)
+    with pytest.raises(project.ProjectError, match=message):
+        project.compile_entry(cls, "hooks")
+
+
+def test_tags_field_must_be_a_dict_input():
+    cls = type("Bad", (project.Resource,), {
+        "__annotations__": {"labels": project.Input[str], "i": project.Output[str]}, "ownership": "tags",
+        "labels": project.input(tags=True), "i": project.output(identifier=True),
+        "create": Tagged.create, "read": Tagged.read, "list": Tagged.list})
+    with pytest.raises(project.ProjectError, match="tags=True is for a dict input"):
+        project.compile_entry(cls, "hooks")
+
+
+def test_error_classes_carry_the_taxonomy():
+    assert project.Throttled("slow down", retry_after=2.0).error_class == "Throttled"
+    err = project.NotFound("gone")
+    assert (err.error_class, err.code, err.message) == ("NotFound", "NotFound", "gone")
+    assert project.Invalid("x", code="BadUrl").code == "BadUrl"
+    assert issubclass(project.Fatal, project.Error)
 
 
 def test_no_read_is_the_not_observable_flag_and_no_update_replaces():
