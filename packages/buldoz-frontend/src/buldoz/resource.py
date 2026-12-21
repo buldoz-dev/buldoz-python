@@ -30,7 +30,6 @@ _CREDENTIAL_ARGS = {
     "profile", "access_key", "secret_key", "token", "assume_role", "assume_roles", "shared_credentials_files",
     "shared_config_files", "assume_role_with_web_identity", "credentials",
 }
-_DEFAULT_PARTITION = {"aws": "aws"}
 
 
 def address_segment(name: Any, key: Any, origin: dict[str, Any]) -> str:
@@ -84,10 +83,11 @@ class Provider:
             config.setdefault("account", allowed[0])
         for key, value in config.items():
             _check_no_token(value, f"provider config {key!r}", origin)
-        from ._bundle import is_project
+        from ._bundle import backend_defaults
 
-        if not is_project(self.ns):  # a project provider's backend config stays {} (19)
-            config.setdefault("partition", _DEFAULT_PARTITION.get(self.ns, self.ns))
+        # 12 § B6: the bundle's defaults (partition: aws for aws and tfaws), never the namespace (buldoz#40)
+        for key, value in backend_defaults(self.ns).items():
+            config.setdefault(key, value)
         self.backend_id = f"{self.ns}.{resource_name}"
         self.config = dict(config)
         self.default_tags = dict(default_tags)
