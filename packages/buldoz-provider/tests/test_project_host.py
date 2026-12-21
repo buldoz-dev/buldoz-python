@@ -42,13 +42,15 @@ class Marker(project.Resource):
 '''
 
 
-def declaration(tmp_path: Path, source: str = BOUNDARY, kind: str = "hooks") -> Path:
+def declaration(tmp_path: Path, source: str = BOUNDARY, kind: str = "hooks", allow: dict | None = None,
+                code: list[str] | None = None) -> Path:
     boundary = tmp_path / "providers" / kind
     boundary.mkdir(parents=True)
     (boundary / "__init__.py").write_text(source, "utf-8")
     path = tmp_path / f"{kind}.json"
-    path.write_text(json.dumps({"kind": kind, "project": str(boundary), "code": [],
-                                "root": str(tmp_path), "allow": {}}), "utf-8")
+    path.write_text(json.dumps({"kind": kind, "project": str(boundary),
+                                "code": [str(tmp_path / c) for c in code or []],
+                                "root": str(tmp_path), "allow": allow or {}}), "utf-8")
     return path
 
 
@@ -147,7 +149,8 @@ class Marker(project.Resource):
 @pytest.fixture
 def worker(tmp_path):
     store = tmp_path / "store.json"
-    client = launch([sys.executable, "-P", "-m", "buldoz_provider.host", str(declaration(tmp_path, STORED))],
+    decl = declaration(tmp_path, STORED, allow={"write": ["store.json"]})  # 19 § Allowances: its one file
+    client = launch([sys.executable, "-P", "-m", "buldoz_provider.host", str(decl)],
                     env={**os.environ, "STORE": str(store)}, versions=(6,), timeout=30)
     try:
         yield client, store

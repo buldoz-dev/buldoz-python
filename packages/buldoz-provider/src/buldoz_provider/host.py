@@ -48,8 +48,17 @@ Errors raised as ``project.Error`` subclasses keep their taxonomy class;
 anything else is ``Fatal`` with the exception and the last frames of its
 traceback, the request's sensitive input values redacted.
 
-The allowance guard and the import boundary (``allow``, 19 § Allowances /
-§ Import boundary) land in PP3: the declaration already carries them.
+Enforcement (PP3, ``guard``): before the boundary package is imported the
+host installs the import boundary (a project file outside the boundary and
+the ``code`` dirs is refused, ``ProviderImportOutsideBoundary``) and the
+allowance audit hook (no process, no socket, no write outside the worker's
+temp dir unless ``allow`` declares it), so both cover the provider's
+import-time code too. The worker's temp dir is its own (``TMPDIR`` and
+``tempfile`` point at it, removed at exit). Its stdout/stderr are redacted:
+every sensitive value an operation received (a sensitive input) or returned
+(a sensitive output) is replaced by ``<redacted>`` in what the provider
+prints or logs (19 § Secrets); the engine captures that output as log lines
+(15 § Redaction applies there too).
 """
 
 from __future__ import annotations
@@ -58,9 +67,11 @@ import atexit
 import importlib.util
 import json
 import logging
+import os
 import shutil
 import sys
 import tempfile
+import threading
 import traceback
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -70,8 +81,8 @@ import grpc
 
 from .extension import Extension
 
-__all__ = ["ProjectCloud", "ProjectExtension", "ProjectHost", "ProjectUpgrades", "collect_types", "load_boundary",
-           "main", "pid_of"]
+__all__ = ["ProjectCloud", "ProjectExtension", "ProjectHost", "ProjectUpgrades", "RedactingStream", "SecretValues",
+           "collect_types", "load_boundary", "main", "pid_of", "worker_tmp"]
 
 # Ownership codec of a project provider (03 § Ownership codec): the generic
 # "buldoz:" keys, values of any printable character (the tag map is the
@@ -171,17 +182,68 @@ def _sensitive_values(value: Any) -> list[str]:
     return []
 
 
+# Values shorter than this are not redacted from the output stream: "1" or
+# "true" would garble every line (errors still redact them, they are local).
+_MIN_REDACTED = 4
+
+
+class SecretValues:
+    """The sensitive values this worker has seen (inputs received, outputs
+    returned): what its output stream redacts, for the worker's life (they
+    are in its memory anyway)."""
+
+    def __init__(self) -> None:
+        self._values: set[str] = set()
+        self._ordered: tuple[str, ...] = ()
+        self._lock = threading.Lock()
+
+    def add(self, values: Iterable[str]) -> None:
+        fresh = {v for v in values if len(v) >= _MIN_REDACTED} - self._values
+        if fresh:
+            with self._lock:
+                self._values |= fresh
+                self._ordered = tuple(sorted(self._values, key=len, reverse=True))
+
+    def redact(self, text: str) -> str:
+        for value in self._ordered:
+            if value in text:
+                text = text.replace(value, _REDACTED)
+        return text
+
+
+class RedactingStream:
+    """A text stream writing through ``SecretValues.redact`` (the worker's
+    stdout/stderr, 19 § Secrets)."""
+
+    def __init__(self, stream: Any, secrets: SecretValues):
+        self._stream = stream
+        self._secrets = secrets
+
+    def write(self, text: str) -> int:
+        self._stream.write(self._secrets.redact(text))
+        return len(text)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
 class ProjectCloud:
     """The cloud operation API (``extension`` module docstring) over the
     project's classes: ``config``, ``whoami``, ``read`` and ``list``
     (mutations are ``ProjectExtension._apply``'s, with the project
     semantics). Views are ``{pid, type, identifier, properties}``."""
 
-    def __init__(self, kind: str, classes: Mapping[str, type], registry: _Entries, tmp: Path):
+    def __init__(self, kind: str, classes: Mapping[str, type], registry: _Entries, tmp: Path,
+                 secrets: SecretValues | None = None):
         self.kind = kind
         self.classes = dict(classes)
         self.registry = registry
         self.tmp = tmp
+        self.secrets = secrets if secrets is not None else SecretValues()
         self.log = logging.getLogger(f"buldoz.project.{kind}")
 
     # -- helpers used by the extension too --------------------------------------
@@ -365,6 +427,7 @@ class ProjectExtension(Extension):
         ctx = project.context(spec.name, "apply", instance)
         secrets = [s for name, value in desired.items() if spec.meta(name).get("sensitive")
                    for s in _sensitive_values(value)]
+        project.secrets.add(secrets)  # redacted from the worker's output from now on (19 § Secrets)
         tag_prop = spec.tag_property
         ownership = dict(request.ownership_tags) if tag_prop else {}
 
@@ -376,6 +439,7 @@ class ProjectExtension(Extension):
             if not isinstance(outputs, Mapping):
                 raise _cloud_error("Fatal", "BadCreate",
                                    f"{spec.name}.create returned {type(outputs).__name__}, not a dict of outputs")
+            self._seen_outputs(spec, outputs)
             return self._done(spec, project.view(spec.name, {**props, **outputs}))
 
         if request.op == pb.ApplyRequest.DELETE:
@@ -397,9 +461,17 @@ class ProjectExtension(Extension):
         if outputs is not None and not isinstance(outputs, Mapping):
             raise _cloud_error("Fatal", "BadUpdate",
                                f"{spec.name}.update returned {type(outputs).__name__}, not a dict of outputs")
+        self._seen_outputs(spec, outputs or {})
         before = {k: v for k, v in observed.items() if k in spec.read_only}
         return self._done(spec, project.view(spec.name, {**before, **dict(identifier or {}), **props,
                                                          **dict(outputs or {})}))
+
+
+    def _seen_outputs(self, spec: Any, outputs: Mapping[str, Any]) -> None:
+        """A sensitive output (a generated secret) is redacted from the
+        worker's output from now on."""
+        self.project.secrets.add([s for name, value in outputs.items() if spec.meta(name).get("sensitive")
+                                  for s in _sensitive_values(value)])
 
 
 class ProjectUpgrades:
@@ -457,13 +529,13 @@ class ProjectHost:
     """The services of one project provider: ``buldoz.v1`` and tfplugin6."""
 
     def __init__(self, kind: str, entries: dict[str, dict[str, Any]], classes: Mapping[str, type] | None = None,
-                 tmp: Path | None = None):
+                 tmp: Path | None = None, secrets: SecretValues | None = None):
         self.kind = kind
         self.entries = entries
         if tmp is None:
             tmp = Path(tempfile.mkdtemp(prefix=f"bdz-{kind}-"))
             atexit.register(shutil.rmtree, tmp, True)
-        self.cloud = ProjectCloud(kind, classes or {}, _Entries(entries), tmp)
+        self.cloud = ProjectCloud(kind, classes or {}, _Entries(entries), tmp, secrets)
         self.servicer = ProjectExtension(kind, entries, self.cloud)
         self.upgrades = ProjectUpgrades(self.cloud)
 
@@ -484,6 +556,25 @@ class ProjectHost:
         tf_grpc.add_ProviderServicer_to_server(self.upgrades.servicer, server)
 
 
+def worker_tmp(kind: str) -> Path:
+    """The worker's own temp dir (19 § The worker: a per-run temp dir), the
+    only place it writes by default: ``TMPDIR`` and ``tempfile`` point at it,
+    removed at exit."""
+    tmp = Path(tempfile.mkdtemp(prefix=f"bdz-{kind}-")).resolve()
+    atexit.register(shutil.rmtree, tmp, True)
+    os.environ["TMPDIR"] = str(tmp)
+    tempfile.tempdir = str(tmp)
+    return tmp
+
+
+def _absolute_allow(allow: Mapping[str, Any], root: Path) -> dict[str, Any]:
+    out = dict(allow or {})
+    for key in ("read", "write"):
+        if key in out:
+            out[key] = [str((root / str(p)).resolve()) for p in out[key] or []]
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 1:
@@ -491,7 +582,30 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     declaration = load_declaration(argv[0])
     kind = declaration["kind"]
-    module = load_boundary(kind, Path(declaration["project"]))
+    boundary = Path(declaration["project"])
+    root = Path(declaration.get("root") or boundary.parent)
+    from .guard import ProviderImportOutsideBoundary, install_allowances, install_boundary
+
+    # 19 § The worker / § Secrets: its own temp dir, its output redacted
+    tmp = worker_tmp(kind)
+    secrets = SecretValues()
+    sys.stderr = RedactingStream(sys.stderr, secrets)
+    # stdout carries the go-plugin handshake line: what the provider prints
+    # while it loads goes to stderr (``serve`` points stdout there after it)
+    handshake, sys.stdout = sys.stdout, sys.stderr
+    socket_dir = os.environ.get("PLUGIN_UNIX_SOCKET_DIR") or str(tmp)
+    # 19 § Import boundary and § Allowances, before any provider code runs
+    install_boundary(kind, root=root, boundary=boundary, code=[str(c) for c in declaration.get("code") or []])
+    install_allowances(kind, _absolute_allow(declaration.get("allow") or {}, root), root=root,
+                       writable=[tmp, socket_dir])
+    try:
+        module = load_boundary(kind, boundary)
+    except ProviderImportOutsideBoundary as exc:
+        print(f"buldoz_provider.host: {exc}", file=sys.stderr)
+        return 2
+    except PermissionError as exc:  # an allowance refused at import time
+        print(f"buldoz_provider.host: importing {boundary}: {exc}", file=sys.stderr)
+        return 2
     from .project import ProjectError, compile_entries
 
     types = collect_types(module)
@@ -505,9 +619,10 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
-    host = ProjectHost(kind, entries, {f"{kind}:{cls.__name__}": cls for cls in types})
+    host = ProjectHost(kind, entries, {f"{kind}:{cls.__name__}": cls for cls in types}, tmp=tmp, secrets=secrets)
     from .goplugin import serve
 
+    sys.stdout = handshake
     return serve(host.register, versions=(6,))
 
 
