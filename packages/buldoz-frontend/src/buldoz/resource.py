@@ -84,7 +84,10 @@ class Provider:
             config.setdefault("account", allowed[0])
         for key, value in config.items():
             _check_no_token(value, f"provider config {key!r}", origin)
-        config.setdefault("partition", _DEFAULT_PARTITION.get(self.ns, self.ns))
+        from ._bundle import is_project
+
+        if not is_project(self.ns):  # a project provider's backend config stays {} (19)
+            config.setdefault("partition", _DEFAULT_PARTITION.get(self.ns, self.ns))
         self.backend_id = f"{self.ns}.{resource_name}"
         self.config = dict(config)
         self.default_tags = dict(default_tags)
@@ -124,6 +127,15 @@ def _default_provider(ns: str, origin: dict[str, Any]) -> Provider:
     if len(declared) == 1:
         return declared[0]
     if not declared:
+        from ._bundle import is_project
+
+        if is_project(ns):
+            # A project provider needs no declaration: the front-end emits
+            # the backend {"kind": ns, "config": {}} (19 § Types and the registry).
+            provider_cls = type("Provider", (Provider,), {"ns": ns})
+            provider = provider_cls.__new__(provider_cls)
+            Provider.__init__(provider, "default")
+            return provider
         raise BuldozError(
             f"no {ns} provider: declare {ns}.Provider(...) or set config keys {ns}:region/{ns}:account (12 § B6)",
             origin, code="fe.no_provider",

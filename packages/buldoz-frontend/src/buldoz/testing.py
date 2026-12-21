@@ -24,6 +24,7 @@ import json
 import os
 import runpy
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +121,7 @@ def synth(
     stacks: dict[str, Any] | None = None,
     answers: dict[str, Any] | None = None,
     previous_stacks: list[str] | None = None,
+    project_namespaces: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Run ``entry`` in this process and return its IR (see module docstring).
 
@@ -136,6 +138,8 @@ def synth(
     for ns, path in (registries or {}).items():
         manifest = json.loads((Path(path) / "manifest.json").read_text("utf-8"))
         hello["registries"][ns] = {"root": manifest["root"], "path": str(Path(path).resolve())}
+        if ns in set(project_namespaces):  # a project provider's namespace (19), as the engine marks it
+            hello["registries"][ns]["project"] = True
     lock_data = json.loads(Path(lock).read_text("utf-8")) if lock else {"entries": {}}
     channel = _InProcessChannel(hello=hello, lock=lock_data, known=known or {}, stacks=stacks or {},
                                 answers=answers)

@@ -18,7 +18,21 @@ from typing import Any
 
 from ._program import BuldozError
 
-__all__ = ["bundle"]
+__all__ = ["bundle", "is_project"]
+
+
+def is_project(ns: str) -> bool:
+    """Is ``ns`` a project provider's namespace? The engine marks its hello
+    entry (``"project": true``): the front-end then emits the backend
+    ``{"kind": ns, "config": {}}`` when the program declares no provider
+    (19 § Types and the registry)."""
+    from .synth import runtime
+
+    try:
+        spec = (runtime.hello().get("registries") or {}).get(ns) or {}
+    except runtime.NotInSynth:  # a Provider built outside synth (unit tests)
+        return False
+    return bool(spec.get("project"))
 
 
 class Bundle:
