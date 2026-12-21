@@ -232,6 +232,10 @@ def test_signature_types():
     assert sig.params == (("separator", cty.STRING, False),) and sig.variadic == ("parts", cty.STRING, False)
     assert signature(ENTRIES["demo::split"][0]).returns == cty.ListType(cty.STRING)
     assert signature(ENTRIES["demo::echo"][0]).returns == cty.DYNAMIC
+    # {} admits any value, null too (as JSON Schema does): allow_null_value on the tfplugin side
+    assert signature(ENTRIES["demo::echo"][0]).params == (("value", cty.DYNAMIC, True),)
+    response = _tf_call(_Plain(functions()), tf6, "echo", [None])
+    assert not response.error.text and decode_result(ENTRIES["demo::echo"][0], response.result.msgpack) is None
     with pytest.raises(FunctionError):
         encode_arguments(ENTRIES["demo::split"][0], [",", "a", "b"])
 

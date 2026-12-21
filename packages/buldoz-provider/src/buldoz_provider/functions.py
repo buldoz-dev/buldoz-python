@@ -85,7 +85,8 @@ def value_type(schema: Mapping[str, Any]) -> tuple[cty.Type, bool]:
     inverse of the registry's mapping of tfplugin types (``{}`` = dynamic,
     ``uniqueItems`` arrays = sets, objects of ``additionalProperties`` = maps)."""
     kind = schema.get("type")
-    nullable = isinstance(kind, list) and "null" in kind
+    # No "type" at all ({} = any value) admits null as JSON Schema does.
+    nullable = kind is None or (isinstance(kind, list) and "null" in kind)
     if isinstance(kind, list):
         rest = [k for k in kind if k != "null"]
         kind = rest[0] if len(rest) == 1 else None
