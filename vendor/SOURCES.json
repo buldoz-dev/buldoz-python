@@ -5,6 +5,8 @@
     "docs/specs/m0/registry-entry.schema.json": "packages/buldoz-core/src/buldoz_core/schemas/registry-entry.schema.json",
     "docs/specs/m0/plan.schema.json": "packages/buldoz-core/src/buldoz_core/schemas/plan.schema.json",
     "docs/specs/m0/permissions.schema.json": "packages/buldoz-core/src/buldoz_core/schemas/permissions.schema.json",
+    "docs/specs/m0/tfmap.schema.json": "packages/buldoz-core/src/buldoz_core/schemas/tfmap.schema.json",
+    "docs/specs/m0/tf-address-map.schema.json": "packages/buldoz-core/src/buldoz_core/schemas/tf-address-map.schema.json",
     "docs/specs/m0/proto/buldoz": "vendor/buldoz/docs/specs/m0/proto/buldoz",
     "docs/specs/m0/proto/goplugin": "vendor/buldoz/docs/specs/m0/proto/goplugin",
     "docs/specs/m0/proto/tfplugin5": "vendor/buldoz/docs/specs/m0/proto/tfplugin5",

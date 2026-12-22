@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 
 
 @pytest.mark.parametrize("name", ["ir.schema.json", "registry-entry.schema.json", "plan.schema.json",
-                                  "permissions.schema.json"])
+                                  "permissions.schema.json", "tfmap.schema.json", "tf-address-map.schema.json"])
 def test_packaged_schema_loads_and_is_valid(name):
     schema = json.loads(resources.files("buldoz_core").joinpath("schemas", name).read_bytes())
     Draft202012Validator.check_schema(schema)
