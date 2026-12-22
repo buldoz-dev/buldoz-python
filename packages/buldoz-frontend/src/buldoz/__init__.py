@@ -3,8 +3,9 @@
 Pulumi-style surface (12 § B): ``ResourceOptions``, ``Output``, ``Config``,
 ``export``, ``get_stack``, ``get_project``, ``secret_ref``, ``cel``,
 ``nonsensitive``, ``ComponentResource``, ``group``, ``StackReference``,
-``Input``/``Inputs`` (type aliases), ``log``;
-resources live in ``buldoz.providers.<ns>``.
+``Input``/``Inputs`` (type aliases), ``log``, ``fn`` (the built-in
+functions, 20); resources live in ``buldoz.providers.<ns>``, a namespace's
+provider functions in ``buldoz.providers.<ns>.fn``.
 
 Attributes load lazily (PEP 562): ``import buldoz.synth`` — what every
 synth subprocess does first — must not pay for the API, and using the API
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # what editors and type checkers see; at run time the names load lazily (below)
     from . import command as command
+    from . import fn as fn
     from . import log as log
     from ._program import BuldozError as BuldozError
     from ._program import UnknownAtSynth as UnknownAtSynth
@@ -80,6 +82,7 @@ _EXPORTS = {
     "Inputs": ("output", "Inputs"),
     "log": ("log", None),
     "command": ("command", None),
+    "fn": ("fn", None),
 }
 
 # Pulumi names Buldoz does not have, with the Buldoz way (12 § A7, § B9): a

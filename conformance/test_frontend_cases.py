@@ -23,16 +23,29 @@ from conftest import FIXTURES, ROOT, SPECS, load_json
 CASES_DIR = FIXTURES / "frontend-cases"
 PROGRAMS = ROOT / "conformance" / "frontend"
 FAKE_BUNDLE = SPECS / "fake-registry"
+# a case's `registries`: the fake bundle, and the engine's built-in one (`buldoz`, 20) shipped in buldoz
+BUILTIN_BUNDLE = ROOT / "packages" / "buldoz-frontend" / "src" / "buldoz" / "_builtin_registry"
+REGISTRIES = {"fake": FAKE_BUNDLE, "buldoz": BUILTIN_BUNDLE}
 CASES = sorted(p.name for p in CASES_DIR.iterdir() if (p / "case.json").is_file())
 
 # case -> why this front-end does not run it (none for Python: the cases were written from it)
 SKIPS: dict[str, str] = {}
 
 
+def strip_call_origins(value):
+    """A function call's ``origin`` (its call site, 20 § IR: the call node) is
+    language-specific like a node's; a ``lit`` is data and keeps its keys."""
+    if isinstance(value, list):
+        return [strip_call_origins(v) for v in value]
+    if not isinstance(value, dict) or value.get("$t") == "lit":
+        return value
+    return {k: strip_call_origins(v) for k, v in value.items() if not (k == "origin" and value.get("$t") == "fn")}
+
+
 def semantic(ir: dict) -> dict:
     out = {k: v for k, v in ir.items() if k not in ("program", "diagnostics")}
     out["resources"] = [{k: v for k, v in n.items() if k != "origin"} for n in ir.get("resources", [])]
-    return out
+    return strip_call_origins(out)
 
 
 def canonical(ir: dict) -> bytes:
@@ -73,7 +86,8 @@ def test_case(name):
     program = PROGRAMS / name
     hello = case["hello"]
     kwargs = {"config": hello.get("config", {}), "stack": hello["stack"], "project": hello["project"],
-              "registries": {"fake": FAKE_BUNDLE}, "answers": case.get("answers", {}),
+              "registries": {ns: REGISTRIES[ns] for ns in case.get("registries", ["fake"])},
+              "answers": case.get("answers", {}),
               "previous_stacks": hello.get("previous_stacks")}
     if "lock" in case:
         kwargs["lock"] = CASES_DIR / name / case["lock"]
@@ -105,3 +119,15 @@ def test_lookup_case_consumes_one_entry():
     consumed = {k: e["value"] for k, e in lock["entries"].items() if e["args"] == {"env": "dev"}}
     assert expected["lock_hash"] == digest(consumed)
     assert len(lock["entries"]) == 2 and json.dumps(lock)  # the other entry is there
+
+
+def test_fn_inspect_case_consumes_the_inspected_calls_only():
+    """20 § Synth-time results: the calls the program inspects are `fn:`
+    entries it consumes; the call it passes on lazily (`lazy`) is not."""
+    from buldoz_core.hashing import digest
+
+    lock = load_json(CASES_DIR / "fn-inspect" / "lock.json")
+    expected = load_json(CASES_DIR / "fn-inspect" / "expected.ir.json")
+    unused = {"fn:buldoz::cidrhost@1": ["10.0.0.0/24", 6]}
+    consumed = {k: e["value"] for k, e in lock["entries"].items() if unused.get(e["kind"]) != e["args"]["args"]}
+    assert len(consumed) == 2 and expected["lock_hash"] == digest(consumed)

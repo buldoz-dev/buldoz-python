@@ -7,7 +7,9 @@ this synth (12 § B2)::
 Type ``ns:Name`` becomes ``<ns>.Name``; CloudFormation-style types
 ``ns:Org::Service::Name`` become ``<ns>.<service>.Name`` (a keyword service
 gets a trailing ``_``: ``aws.lambda_.Function``; ``buldoz_core.naming``).
-Every namespace module also has a ``Provider`` class (12 § B6).
+Every namespace module also has a ``Provider`` class (12 § B6) and an
+``fn`` module: the namespace's provider functions (``fake.fn.concat``,
+``aws.fn.arn_parse``; 20, ``buldoz._functions``).
 
 Only the bundle's index is read here: a service module is created on its
 first attribute access and each class from its entry on first use, so
@@ -61,6 +63,10 @@ def _build(ns: str) -> types.ModuleType:
         setattr(module, name, sub)
         return sub
 
+    if "fn" not in services:  # 20: the namespace's provider functions (fake.fn.concat), from the same bundle
+        from .._functions import function_module
+
+        module.fn = function_module(ns, f"{module.__name__}.fn", loaded)
     module.__getattr__ = service_module  # PEP 562
     module.__dir__ = lambda: sorted({*vars(module), *services})
     from .._bundle import builtin_namespaces

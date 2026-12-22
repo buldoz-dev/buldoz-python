@@ -101,3 +101,34 @@ def test_unreadable_entry_and_side_file_are_registry_errors(tmp_path):
         bundle.side_file("provenance.json")
     with pytest.raises(RegistryError):
         bundle.side_file("missing.json")
+
+
+def test_function_entries_are_read_and_hash_checked(tmp_path):
+    """20 § Function entry: ``Bundle.function_entry`` (what ``bdz sdk stubs`` reads)."""
+    import shutil
+
+    import pytest
+
+    from buldoz_core.registry import RegistryError
+
+    bundle = Bundle.open(FAKE)
+    assert bundle.functions() == ["fake::coalesce", "fake::concat", "fake::echo", "fake::parse_port", "fake::split"]
+    assert "fake::split" not in bundle.types()
+    entry = bundle.function_entry("fake::concat")
+    assert entry["function"] == "fake::concat" and entry["params"][-1]["variadic"] is True
+    with pytest.raises(RegistryError) as excinfo:
+        bundle.function_entry("fake::nope")
+    assert excinfo.value.diagnostics[0].code == "registry.unknown_function"
+    with pytest.raises(RegistryError) as excinfo:
+        bundle.function_entry("fake:Tagged")  # a type is not a function
+    assert excinfo.value.diagnostics[0].code == "registry.unknown_function"
+
+    copy = tmp_path / "fake"
+    shutil.copytree(FAKE, copy)
+    file = copy / "functions" / (Bundle.open(copy).index["fake::split"].split(":", 1)[1] + ".json")
+    doc = json.loads(file.read_text())
+    doc["summary"] = "changed"
+    file.write_text(json.dumps(doc))
+    with pytest.raises(RegistryError) as excinfo:
+        Bundle.open(copy).function_entry("fake::split")
+    assert excinfo.value.diagnostics[0].code == "registry.entry_hash_mismatch"

@@ -96,6 +96,15 @@ bundle built before them has none.
   on an unknown value raise.
 - Object properties take the structure (`redrive_policy={"deadLetterTargetArn": dlq.arn, "maxReceiveCount": 5}`);
   `json.dumps(...)` or `Output.json_dumps(...)` of it is accepted too.
+- **Functions** (Terraform's `cidrsubnet`, `jsonencode`, `provider::aws::arn_parse`…;
+  Pulumi's `std` invokes) are `buldoz.fn.<name>(...)` for the built-ins and
+  `<ns>.fn.<name>(...)` for a provider's (`fake.fn.split(",", text)`),
+  typed by `bdz sdk stubs`. A call is lazy: the engine computes it at plan
+  (also over values known only then). Branching on a result (`if`, `==`,
+  `len`, iteration, indexing) needs it at synth: every argument must be a
+  literal, and the value is pinned in `buldoz.lock` (a `fn:` entry; `bdz
+  synth --locked` fails on a missing one, `bdz lock refresh --kind fn:<ref>`
+  re-resolves). A secret argument is refused (`fe.sensitive_function_arg`).
 
 ## Config, secrets, stacks
 

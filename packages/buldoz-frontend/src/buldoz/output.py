@@ -174,6 +174,8 @@ class Output[T]:
         if self._known:
             return Output(self._value[key], known=True, sensitive=self._sensitive)
         value = self._value
+        if _is_call(value):  # 20: indexing a function result inspects it
+            return Output(self._inspect("indexing")[key], known=True)
         if isinstance(value, dict) and value.get("$t") == "ref":
             return Output({**value, "path": [*value["path"], key]}, known=False, sensitive=self._sensitive)
         raise BuldozError("only resource attributes can be indexed at synth; use cel() for computed values", code="fe.unknown_at_synth")
@@ -212,6 +214,8 @@ class Output[T]:
                 return Output(format(self._value, spec), known=True, sensitive=True)._token()
             return format(self._value, spec)
         if spec:
+            if _is_call(self._value):
+                return format(self._inspect("a format spec"), spec)
             raise UnknownAtSynth("an unknown Output cannot be formatted with a format spec")
         return self._token()
 
@@ -227,6 +231,18 @@ class Output[T]:
 
     # ------------------------------------------------------------------ inspection
 
+    def _inspect(self, what: str) -> Any:
+        """The value an inspection needs at synth: the known value, or a
+        function result computed over literal arguments through the
+        lock-backed ``fn:`` lookup (20 § Synth-time results); else refused."""
+        if self._known:
+            return self._value
+        if _is_call(self._value):
+            from ._functions import call_value
+
+            return call_value(self._value, what)[1]
+        return self._refuse(what)
+
     def _refuse(self, what: str) -> Any:
         raise UnknownAtSynth(
             f"{what} of a value only known at apply ({_describe(self._value)}); "
@@ -235,12 +251,12 @@ class Output[T]:
         )
 
     def __bool__(self) -> bool:
-        return bool(self._value) if self._known else self._refuse("truth value")
+        return bool(self._inspect("truth value"))
 
     def __eq__(self, other: object) -> bool:  # type: ignore[override]
-        if self._known:
-            return self._value == (other._value if isinstance(other, Output) and other._known else other)
-        return self._refuse("comparison")
+        if isinstance(other, Output) and (other._known or _is_call(other._value)):
+            other = other._inspect("comparison")
+        return self._inspect("comparison") == other
 
     def __ne__(self, other: object) -> bool:  # type: ignore[override]
         return not self.__eq__(other)
@@ -248,21 +264,19 @@ class Output[T]:
     __hash__ = object.__hash__  # identity: Outputs can live in sets and dict values
 
     def __int__(self) -> int:
-        return int(self._value) if self._known else self._refuse("int()")
+        return int(self._inspect("int()"))
 
     def __float__(self) -> float:
-        return float(self._value) if self._known else self._refuse("float()")
+        return float(self._inspect("float()"))
 
     def __len__(self) -> int:
-        return len(self._value) if self._known else self._refuse("len()")
+        return len(self._inspect("len()"))
 
     def __iter__(self):
-        if self._known:
-            return iter(self._value)
-        return self._refuse("iteration")
+        return iter(self._inspect("iteration"))
 
     def __contains__(self, item: Any) -> bool:
-        return item in self._value if self._known else self._refuse("'in'")
+        return item in self._inspect("'in'")
 
     # ------------------------------------------------------------------ tokens
 
@@ -295,9 +309,16 @@ def _attribute_resolver(value: Any):
     return None
 
 
+def _is_call(value: Any) -> bool:
+    """An IR provider-function call (20): computable at synth over literal arguments."""
+    return isinstance(value, dict) and value.get("$t") == "fn"
+
+
 def _describe(value: Any) -> str:
     if isinstance(value, dict) and value.get("$t") == "ref":
         return f"{value['address']}.{'.'.join(str(p) for p in value['path']) or '<identifier>'}"
+    if _is_call(value):
+        return f"a {value.get('fn')}(…) call"
     if isinstance(value, dict):
         return f"a {value.get('$t')} expression"
     return "a computed value"

@@ -13,6 +13,14 @@ described object (``QueueRedrivePolicyArgs``), every value an ``Input``
 flags a property the type does not have. Every top-level property is also
 an ``Output`` attribute, and ``id`` (the primary identifier) too.
 
+Provider functions (20): a namespace whose bundle declares functions gets
+``<out>/buldoz/providers/<ns>/fn.pyi`` (``fake.fn.concat``), the built-in
+``buldoz`` bundle ``<out>/buldoz/fn.pyi`` (``buldoz.fn.cidrsubnet``): one
+``def`` per function, parameters typed from the entry's schemas (an
+``Input``: literals or Outputs), a variadic last parameter as ``*name``, the
+result an ``Output`` of the return schema. Only the bundle is read: no
+provider process.
+
 The engine runs it in the project's interpreter, as it runs synth (06):
 
     python -m buldoz.stubs --out <dir> <ns>=<bundle dir> ...
@@ -254,12 +262,50 @@ def _method_stubs(entry: Mapping, typer: _Typer) -> list[str]:
     return out
 
 
+def _function_stubs(bundle: Bundle, header: str) -> str | None:
+    """The ``fn`` module of a bundle (20), or None when it declares no function."""
+    from ._functions import pinned_functions, python_name
+
+    pinned = pinned_functions(bundle.index, bundle.manifest)
+    if not pinned:
+        return None
+    module = _Module()
+    lines: list[str] = []
+    for name, ref in sorted(pinned.items()):
+        entry = bundle.function_entry(ref)
+        typer = _Typer(module, "".join(w[:1].upper() + w[1:] for w in name.split("_")), {"schema": {}, "names": {}})
+        params = entry.get("params") or []
+        plain = all(p["name"].isidentifier() and not keyword.iskeyword(p["name"]) for p in params)
+        args = []
+        for i, param in enumerate(params):
+            pname = param["name"] if plain else f"arg{i}"
+            annotation = typer.input(param.get("schema") or {}, f"/{param['name']}")
+            args.append(f"*{pname}: {annotation}" if param.get("variadic") else f"{pname}: {annotation}")
+        if not plain and args and not params[-1].get("variadic"):
+            args.append("/")
+        result = typer.output((entry.get("return") or {}).get("schema") or {}, "")
+        doc = ((entry.get("summary") or entry.get("description") or ref).splitlines() or [ref])[0]
+        lines.append(f"\ndef {python_name(name)}({', '.join(args)}) -> _Output[{result}]:\n"
+                     f'    """{_docstring_text(doc)} ({ref})"""\n')
+    return header + "".join(module.blocks) + "".join(lines)
+
+
 def write_stubs(registries: Mapping[str, str], out: Path) -> list[Path]:
-    """One stub package per registry namespace; returns the files written."""
+    """One stub package per registry namespace; returns the files written.
+    The ``buldoz`` namespace is the engine's built-in functions bundle: its
+    stub is ``buldoz/fn.pyi`` (20 § The built-in provider)."""
     written: list[Path] = []
     for ns, path in sorted(registries.items()):
         bundle = Bundle.open(str(path))
         header = _HEADER.format(ns=ns, version=bundle.version, root=bundle.root)
+        functions = _function_stubs(bundle, header)
+        if ns == "buldoz":
+            if functions is not None:
+                (out / "buldoz").mkdir(parents=True, exist_ok=True)
+                file = out / "buldoz" / "fn.pyi"
+                file.write_text(functions, "utf-8")
+                written.append(file)
+            continue
         modules: dict[str | None, _Module] = {}
         classes: dict[str | None, list[str]] = {}
         for type_name in sorted(bundle.types()):
@@ -275,6 +321,11 @@ def write_stubs(registries: Mapping[str, str], out: Path) -> list[Path]:
         directory = out / "buldoz" / "providers" / ns
         directory.mkdir(parents=True, exist_ok=True)
         imports = "".join(f"from . import {service} as {service}\n" for service in sorted(s for s in modules if s))
+        if functions is not None and "fn" not in modules:
+            file = directory / "fn.pyi"
+            file.write_text(functions, "utf-8")
+            written.append(file)
+            imports += "from . import fn as fn\n"
         top = modules.get(None, _Module())
         for service in sorted(s for s in modules if s):
             file = directory / f"{service}.pyi"

@@ -126,6 +126,10 @@ def resolve_known(ir: Any) -> tuple[bool, Any]:
                 return False, None
             pieces.append(value if isinstance(value, str) else json.dumps(value))
         return True, "".join(pieces)
+    if tag == "fn":  # 20 § Synth-time results: arguments known at plan → the lock-backed fn: lookup
+        from ._functions import call_value
+
+        return call_value(ir, "apply()", ask_engine=True)
     # cel (engine-evaluated), secret (never given to user code), nonsensitive, autoname: unknown here.
     return False, None
 
