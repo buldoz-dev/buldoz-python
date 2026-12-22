@@ -129,6 +129,60 @@ def _module_attr(ns: str, name: str) -> Any:
     return getattr(module, name)
 
 
+# --------------------------------------------------------------------------- templatefile (FN6)
+
+
+def test_templatefile_reads_the_file_and_calls_over_its_text(run, tmp_path):
+    (tmp_path / "templates").mkdir()
+    text = "\ufeffport=${port}\r\n%{ for n in names ~}\n${n} \u00e9\n%{ endfor ~}\n"
+    (tmp_path / "templates" / "web.tftpl").write_bytes(text.encode("utf-8"))
+    ir = run('''
+        web = fake.Tagged("web", name="web")
+        fake.Named("a", name="a", target=buldoz.fn.templatefile("templates/web.tftpl", port=80, names=["x"]))
+        fake.Named("b", name="b", target=buldoz.fn.templatefile(__import__("pathlib").Path("templates/web.tftpl"),
+                                                                {"port": web.endpoint}, names=[]))
+    ''')
+    a, b = _props(ir, "a")["Target"], _props(ir, "b")["Target"]
+    assert a["fn"] == "buldoz::templatefile@1" and a["origin"] == {"file": "main.py", "line": 5}
+    assert a["args"] == [text, {"port": 80, "names": ["x"]}]  # byte for byte: BOM and CR LF kept
+    assert b["args"] == [text, {"port": {"$t": "ref", "address": "web", "path": ["Endpoint"]}, "names": []}]
+    assert "tftpl" not in json.dumps(ir) and str(tmp_path) not in json.dumps(ir)  # no path in the IR
+    assert ir["registries"]["buldoz"]
+
+
+def test_templatefile_takes_an_absolute_path(run, tmp_path):
+    other = tmp_path.parent / f"{tmp_path.name}-elsewhere.tftpl"
+    other.write_text("x=${x}")
+    ir = run(f'fake.Named("a", name="a", target=buldoz.fn.templatefile({str(other)!r}, x=1))\n')
+    assert _props(ir, "a")["Target"]["args"] == ["x=${x}", {"x": 1}]
+
+
+@pytest.mark.parametrize("call, message", [
+    ('buldoz.fn.templatefile("missing.tftpl")', "cannot read 'missing.tftpl'"),
+    ('buldoz.fn.templatefile(".")', "cannot read '.'"),
+    ('buldoz.fn.templatefile("latin1.tftpl")', "'latin1.tftpl' is not UTF-8 (byte 0)"),
+    ('buldoz.fn.templatefile("ok.tftpl", {"a": 1}, a=2)', "variable 'a' given twice"),
+    ('buldoz.fn.templatefile("ok.tftpl", ["a"])', "vars must be a mapping"),
+    ('buldoz.fn.templatefile("ok.tftpl", {1: "a"})', "variable names are strings"),
+    ('buldoz.fn.templatefile(fake.Tagged("w", name="w").endpoint)', "known at synth"),
+])
+def test_templatefile_refusals_are_invalid_value_at_the_call(run, tmp_path, call, message):
+    (tmp_path / "latin1.tftpl").write_bytes(b"\xe9t\xe9")
+    (tmp_path / "ok.tftpl").write_text("ok")
+    exc = _error(run, f"{call}\n")
+    assert exc.code == "fe.invalid_value" and message in str(exc), str(exc)
+    assert exc.origin["file"] == "main.py" and exc.origin["line"] == 3
+
+
+def test_templatefile_refuses_a_sensitive_variable(run, tmp_path):
+    from buldoz import BuldozError
+
+    (tmp_path / "t.tftpl").write_text("${pw}")
+    with pytest.raises(BuldozError) as excinfo:
+        run('buldoz.fn.templatefile("t.tftpl", pw=buldoz.secret_ref("ssm:/prod/db"))\n')
+    assert excinfo.value.code == "fe.sensitive_function_arg" and "'vars' is sensitive" in str(excinfo.value)
+
+
 # --------------------------------------------------------------------------- sensitivity
 
 
@@ -236,5 +290,9 @@ def test_write_stubs_writes_fn_modules(tmp_path):
     builtin = (tmp_path / "buldoz" / "fn.pyi").read_text()
     assert "def cidrsubnet(prefix: _Input[str], newbits: _Input[int], netnum: _Input[int]) -> _Output[str]:" in builtin
     assert "(buldoz::cidrsubnet@1)" in builtin
+    # templatefile is the file sugar (20 § templatefile@1), not the entry's (template, vars)
+    assert ("def templatefile(path: str | _PathLike[str], vars: _Mapping[str, _Any] | None = None, /, "
+            "**kwargs: _Any) -> _Output[str]:") in builtin
+    assert "from os import PathLike as _PathLike" in builtin
     for path in written:
         ast.parse(path.read_text(), str(path))  # valid Python

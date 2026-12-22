@@ -1,0 +1,2 @@
+# template files are compared byte for byte (their CR LF included): never normalize them
+*.tftpl -text

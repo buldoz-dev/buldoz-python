@@ -105,6 +105,13 @@ bundle built before them has none.
   literal, and the value is pinned in `buldoz.lock` (a `fn:` entry; `bdz
   synth --locked` fails on a missing one, `bdz lock refresh --kind fn:<ref>`
   re-resolves). A secret argument is refused (`fe.sensitive_function_arg`).
+- **Templates** (`templatefile(path, vars)`, `data "template_file"`):
+  `buldoz.fn.templatefile("web.tftpl", port=80, bucket=bucket.name)` renders
+  the same `.tftpl` file with Terraform's full template syntax. The file is
+  read at synth (relative to the program root) and only its text reaches
+  the IR; a value known only at apply in `${…}` stays a named part of the
+  planned text, one under `%{ if }`/`%{ for }` makes the result known at
+  apply. Calls inside a template reach the built-ins by Terraform name.
 
 ## Config, secrets, stacks
 
