@@ -8,6 +8,7 @@ A bundle is a directory::
     functions/<hex>.json     one compiled entry per function (20), stored as its JCS bytes
     normalizers/vectors.json test vectors of every referenced normalizer
     provenance.json          where each field came from
+    tfmap.json               the Terraform map (11 § Terraform map), when the provider publishes one
 
 ``Bundle.open`` reads only ``manifest.json`` and ``index.json`` and checks
 that the root hash is the hash of the index (and, if given, the root pinned
@@ -25,6 +26,11 @@ type refs (``<ns>:<name>``, even ``aws:AWS::S3::Bucket``): ``types()`` lists
 the types only, ``functions()`` the functions (``is_function_ref``). This
 loader reads type entries; function entries are the engine's and the
 provider's (``buldoz_provider.functions``).
+
+``Bundle.tfmap()`` reads the bundle's Terraform map (``tfmap.json``, listed
+in ``manifest.files`` and outside the root, 11 § Terraform map): what
+``bdz convert`` and ``bdz import terraform`` know of the Terraform types the
+provider's native types replace. Never read by synth, plan or apply.
 """
 
 from __future__ import annotations
@@ -40,9 +46,12 @@ from .diagnostics import Diagnostic, ValidationFailed
 from .hashing import digest, digest_bytes, is_hash
 from .jcs import canonicalize
 
-__all__ = ["Bundle", "RegistryError", "is_function_ref", "registry_entry_schema", "write_bundle"]
+__all__ = ["TFMAP_VERSION", "Bundle", "RegistryError", "TfMap", "is_function_ref", "registry_entry_schema",
+           "write_bundle"]
 
 MANIFEST_VERSION = 1
+TFMAP_VERSION = 1  # the transform vocabulary this loader knows (tfmap.schema.json)
+_TFMAP_KINDS = ("types", "data_sources")
 
 
 def is_function_ref(key: str) -> bool:
@@ -64,11 +73,28 @@ class RegistryError(ValidationFailed):
     registry.entry_invalid       entry fails registry-entry.schema.json
     registry.entry_type_mismatch entry's "type" differs from its index key
     registry.file_hash_mismatch  a side file differs from manifest.files
+    registry.tfmap_invalid       tfmap.json fails tfmap.schema.json (a version this loader knows),
+                                 or has no usable header
     """
 
     @classmethod
     def one(cls, code: str, message: str, path: tuple = ()) -> RegistryError:
         return cls([Diagnostic(code, message, path)])
+
+
+@dataclass(frozen=True)
+class TfMap:
+    """A bundle's Terraform map (tfmap.schema.json). ``types`` and
+    ``data_sources``: Terraform type → entry. ``unusable``: entries of a
+    map newer than this loader (``tfmap_version`` > ``TFMAP_VERSION``) that
+    fail the vocabulary it knows, ``"<kind>.<tf type>"`` → why; a converter
+    treats them as absent (plain path), never guesses."""
+
+    provider: str
+    tfmap_version: int
+    types: dict[str, dict[str, Any]]
+    data_sources: dict[str, dict[str, Any]]
+    unusable: dict[str, str] = field(default_factory=dict)
 
 
 def registry_entry_schema() -> dict[str, Any]:
@@ -193,6 +219,40 @@ class Bundle:
         if not isinstance(entry, dict) or entry.get("function") != ref or not isinstance(entry.get("params"), list):
             raise RegistryError.one("registry.entry_invalid", f"{ref}: not a function entry for {ref!r}")
         return entry
+
+    def tfmap(self) -> TfMap | None:
+        """The Terraform map, or None when the manifest lists no ``tfmap.json``.
+        Hash-checked against ``manifest.files``; a map of a version this
+        loader knows is validated whole, a newer one entry by entry (11 §
+        Terraform map: an entry that fails is unusable, the rest is read)."""
+        if "tfmap.json" not in self.manifest.get("files", {}):
+            return None
+        doc = self.side_file("tfmap.json")
+        version = doc.get("tfmap_version") if isinstance(doc, dict) else None
+        provider = doc.get("provider") if isinstance(doc, dict) else None
+        if not isinstance(version, int) or isinstance(version, bool) or version < 1 or not isinstance(provider, str):
+            raise RegistryError.one("registry.tfmap_invalid", "tfmap.json: no tfmap_version ≥ 1 and provider")
+        validator = schema.validator("tfmap")
+        if version <= TFMAP_VERSION:
+            problems = list(validator.iter_errors(doc))
+            if problems:
+                raise RegistryError([Diagnostic("registry.tfmap_invalid", f"tfmap.json: {e.message}",
+                                                tuple(e.absolute_path)) for e in problems])
+            return TfMap(provider, version, doc.get("types", {}), doc.get("data_sources", {}))
+        neutral = {"tfmap_version": TFMAP_VERSION, "provider": provider, "types": {}}
+        usable: dict[str, dict[str, dict[str, Any]]] = {kind: {} for kind in _TFMAP_KINDS}
+        unusable: dict[str, str] = {}
+        for kind in _TFMAP_KINDS:
+            entries = doc.get(kind) or {}
+            if not isinstance(entries, dict):
+                raise RegistryError.one("registry.tfmap_invalid", f"tfmap.json: {kind} is not an object", (kind,))
+            for name, entry in entries.items():
+                problems = list(validator.iter_errors({**neutral, kind: {name: entry}}))
+                if problems:
+                    unusable[f"{kind}.{name}"] = problems[0].message
+                else:
+                    usable[kind][name] = entry
+        return TfMap(provider, version, usable["types"], usable["data_sources"], unusable)
 
     def __contains__(self, type_name: str) -> bool:
         return type_name in self.index

@@ -51,6 +51,8 @@ _PACKAGED = {
     "ir": ("ir.schema.json", ()),
     "registry-entry": ("registry-entry.schema.json", ()),
     "plan": ("plan.schema.json", ("ir.schema.json", "registry-entry.schema.json", "permissions.schema.json")),
+    "tfmap": ("tfmap.schema.json", ()),
+    "tf-address-map": ("tf-address-map.schema.json", ()),
 }
 
 
@@ -63,9 +65,10 @@ def packaged_schema(file_name: str) -> dict[str, Any]:
 
 @cache
 def validator(name: str) -> Validator:
-    """The shared validator of a packaged schema: ``"ir"``, ``"registry-entry"``
-    or ``"plan"`` (its ``$ref``\\ s to the IR, registry-entry and permissions
-    schemas are resolved locally)."""
+    """The shared validator of a packaged schema: ``"ir"``, ``"registry-entry"``,
+    ``"plan"`` (its ``$ref``\\ s to the IR, registry-entry and permissions
+    schemas are resolved locally), ``"tfmap"`` or ``"tf-address-map"``
+    (11 § Terraform map, docs/plan/tf-convert.md)."""
     file_name, refs = _PACKAGED[name]
     return Validator(packaged_schema(file_name), resources=[packaged_schema(r) for r in refs])
 
