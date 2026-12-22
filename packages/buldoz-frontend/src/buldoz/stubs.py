@@ -18,8 +18,9 @@ Provider functions (20): a namespace whose bundle declares functions gets
 ``buldoz`` bundle ``<out>/buldoz/fn.pyi`` (``buldoz.fn.cidrsubnet``): one
 ``def`` per function, parameters typed from the entry's schemas (an
 ``Input``: literals or Outputs), a variadic last parameter as ``*name``, the
-result an ``Output`` of the return schema. Only the bundle is read: no
-provider process.
+result an ``Output`` of the return schema; ``templatefile`` is the
+front-end's file sugar (``templatefile(path, vars=None, /, **vars)``, 20 §
+templatefile@1). Only the bundle is read: no provider process.
 
 The engine runs it in the project's interpreter, as it runs synth (06):
 
@@ -262,6 +263,17 @@ def _method_stubs(entry: Mapping, typer: _Typer) -> list[str]:
     return out
 
 
+# Built-ins whose front-end binding is not the entry's signature (20 § templatefile@1):
+# ``buldoz.fn.templatefile`` reads the file at synth, the IR call carries its text.
+_SUGAR = {
+    "buldoz::templatefile@1": (
+        "\ndef templatefile(path: str | _PathLike[str], vars: _Mapping[str, _Any] | None = None, /, **kwargs: _Any)"
+        " -> _Output[str]:\n"
+        '    """Reads a Terraform template file (relative to the program root) at synth and renders it over the '
+        'variables at plan. (buldoz::templatefile@1)"""\n'),
+}
+
+
 def _function_stubs(bundle: Bundle, header: str) -> str | None:
     """The ``fn`` module of a bundle (20), or None when it declares no function."""
     from ._functions import pinned_functions, python_name
@@ -272,6 +284,10 @@ def _function_stubs(bundle: Bundle, header: str) -> str | None:
     module = _Module()
     lines: list[str] = []
     for name, ref in sorted(pinned.items()):
+        if ref in _SUGAR:
+            lines.append(_SUGAR[ref])
+            module.blocks.append("from os import PathLike as _PathLike\n")
+            continue
         entry = bundle.function_entry(ref)
         typer = _Typer(module, "".join(w[:1].upper() + w[1:] for w in name.split("_")), {"schema": {}, "names": {}})
         params = entry.get("params") or []

@@ -1,0 +1,5 @@
+port=${port}
+%{ for n in names ~}
+host ${n}
+%{ endfor ~}
+bucket=${bucket}
