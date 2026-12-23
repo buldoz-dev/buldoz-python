@@ -302,7 +302,8 @@ class Driver(Protocol):
     # optional ``equivalent(type_name, name, a, b) -> bool``: the two values of
     # attribute ``name`` mean the same (a policy document with its principals in
     # another order). An import has no earlier value to keep, so it may spell a
-    # value the cloud's way (default: exact equality).
+    # value the cloud's way, and so may an update's Done (the read-back the engine
+    # compares through the registry's normalizers) (default: exact equality).
     # optional ``registry_entry(type_name) -> Mapping | None``: the type's registry
     # entry (its ``ownership`` and ``identity``), for the kit to tell whether a
     # create answered Transient may be sent again (module docstring § Transient).
@@ -714,8 +715,12 @@ def check_update_and_delete(kit: Kit) -> None:
                                                 identifier=done.identifier, tags=kit.markers(stack, "upd"),
                                                 prior=prior))
     props = _from_jv(updated.properties.value) or {}
+    # the Done answers the cloud's read-back, which may spell a value its own way (AWS
+    # collapses a policy's one-element Action list to a string): the engine's diff
+    # compares through the registry's normalizers, the kit through the driver's hook
     for key, value in sample.update.items():
-        require(props.get(key) == value, f"update: {key} = {props.get(key)!r}, want {value!r}")
+        require(_same_value(kit.driver, sample.type, key, props.get(key), value),
+                f"update: {key} = {props.get(key)!r}, want {value!r}")
     kit.settle(sample.type, kit.apply(pb.ApplyRequest.DELETE, sample.type, identifier=done.identifier))
     results = kit.observe(pb.ObserveRequest(request_id=1, type=sample.type,
                                             by_ids=pb.ByIds(identifiers=[done.identifier])))
@@ -1221,6 +1226,23 @@ def _same_value(driver: Any, type_name: str, name: str, got: Any, want: Any) -> 
     return bool(same is not None and same(type_name, name, got, want))
 
 
+def _differences(planned: Any, prior: dict[str, Any], unknown: set[str], config: dict[str, Any]) -> str:
+    """What a plan changes from ``prior``, per attribute (unknown: planned
+    unknown, the provider recomputing it), with the configuration's value: the
+    message names the attribute a real cloud answered unlike the plan expects
+    (a value the configuration leaves null, an equivalent spelling)."""
+    if not isinstance(planned, dict):
+        return f"planned {planned!r}"
+    parts = []
+    for name in sorted(set(planned) | set(prior)):
+        if name in unknown:
+            parts.append(f"{name}: unknown (prior {prior.get(name)!r})")
+        elif planned.get(name) != prior.get(name):
+            parts.append(f"{name}: planned {planned.get(name)!r}, prior {prior.get(name)!r}, "
+                         f"config {config.get(name)!r}")
+    return "; ".join(parts)
+
+
 def _list_config(kit: PlainKit, type_name: str, tf_type: str, tags: dict[str, str]) -> dict[str, Any] | None:
     """The list step's configuration: the driver's ``list_config``, else a
     ``tags`` filter when the list schema has one; None: no list step."""
@@ -1253,7 +1275,9 @@ def plain_check_lifecycle(kit: PlainKit) -> None:
     require(read == state, f"read after create differs: {read} != {state}")
 
     noop = kit.plan(tf_type, state, config)
-    require(kit.value(noop.planned_state, "resource", tf_type) == state, "no-op plan must equal the prior state")
+    noop_planned = kit.value(noop.planned_state, "resource", tf_type)
+    require(noop_planned == state, "no-op plan must equal the prior state: "
+            + _differences(noop_planned, state, kit.unknown_names(noop, tf_type), config))
     require(not noop.requires_replace, "no-op plan must not require replace")
 
     require(sample.update, "tagged sample must define an update")

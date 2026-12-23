@@ -89,6 +89,58 @@ def test_update_prior_applied_is_what_was_sent(monkeypatch):
     assert from_jv(update.prior.observed)["Arn"] == "arn:x"  # the read-back is the observed state
 
 
+class RespellingStub(Stub):
+    """An update answered in the cloud's spelling: a one-element Action list
+    collapsed to a string (AWS DescribeVpcEndpoints, real-AWS run of 12-23)."""
+
+    def Apply(self, request):  # noqa: N802
+        result = super().Apply(request)
+        if request.op == pb.ApplyRequest.UPDATE:
+            obj = self.objects["x"]
+            obj["Policy"] = {"Statement": [{**s, "Action": s["Action"][0]} for s in obj["Policy"]["Statement"]]}
+            result = self._done("x")
+        return result
+
+
+def test_update_compares_by_the_driver_hook(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(contract_kit.time, "sleep", lambda _: None)
+    policy = {"Statement": [{"Effect": "Allow", "Action": ["s3:GetObject"]}]}
+
+    def kit_for(equivalent=None) -> Kit:
+        kit = _kit(RespellingStub())
+        kit.driver.samples = lambda: {"tagged": Sample(type="fake:T", desired=lambda suffix: {"Name": f"n-{suffix}"},
+                                                       update={"Policy": policy})}
+        if equivalent is not None:
+            kit.driver.equivalent = equivalent
+        return kit
+
+    kit = kit_for()
+    with pytest.raises(contract_kit.ContractViolation, match="update: Policy"):
+        check_update_and_delete(kit)  # exact equality without the hook
+
+    def equivalent(type_name, name, a, b):
+        def norm(d):
+            return [{**s, "Action": s["Action"] if isinstance(s["Action"], list) else [s["Action"]]}
+                    for s in d["Statement"]]
+        return name == "Policy" and norm(a) == norm(b)
+
+    check_update_and_delete(kit_for(equivalent))
+    with pytest.raises(contract_kit.ContractViolation, match="update: Policy"):
+        check_update_and_delete(kit_for(lambda *args: False))  # a hook saying no: still a violation
+
+
+def test_plan_differences_name_the_attributes():
+    from buldoz_provider.contract_kit import _differences
+
+    prior = {"Id": "x", "Region": "eu-north-1", "Dns": {"T": "s"}, "Size": 1}
+    planned = {"Id": "x", "Region": None, "Dns": None, "Size": 1}
+    text = _differences(planned, prior, {"Dns"}, {"Region": None, "Size": 1})
+    assert text == "Dns: unknown (prior {'T': 's'}); Region: planned None, prior 'eu-north-1', config None"
+    assert _differences(None, prior, set(), {}) == "planned None"
+
+
 class _Seen(Exception):
     pass
 
