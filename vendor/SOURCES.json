@@ -3,6 +3,7 @@
   "copies": {
     "docs/specs/m0/ir.schema.json": "packages/buldoz-core/src/buldoz_core/schemas/ir.schema.json",
     "docs/specs/m0/registry-entry.schema.json": "packages/buldoz-core/src/buldoz_core/schemas/registry-entry.schema.json",
+    "docs/specs/m0/function-entry.schema.json": "packages/buldoz-core/src/buldoz_core/schemas/function-entry.schema.json",
     "docs/specs/m0/plan.schema.json": "packages/buldoz-core/src/buldoz_core/schemas/plan.schema.json",
     "docs/specs/m0/permissions.schema.json": "packages/buldoz-core/src/buldoz_core/schemas/permissions.schema.json",
     "docs/specs/m0/tfmap.schema.json": "packages/buldoz-core/src/buldoz_core/schemas/tfmap.schema.json",

@@ -25,7 +25,9 @@ PROGRAMS = ROOT / "conformance" / "frontend"
 FAKE_BUNDLE = SPECS / "fake-registry"
 # a case's `registries`: the fake bundle, and the engine's built-in one (`buldoz`, 20) shipped in buldoz
 BUILTIN_BUNDLE = ROOT / "packages" / "buldoz-frontend" / "src" / "buldoz" / "_builtin_registry"
-REGISTRIES = {"fake": FAKE_BUNDLE, "buldoz": BUILTIN_BUNDLE}
+# `cmd`: the `buldoz:command` built-in's bundle (19 § bdz.Command), marked as such in hello
+COMMAND_BUNDLE = CASES_DIR / "_registries" / "cmd"
+REGISTRIES = {"fake": FAKE_BUNDLE, "buldoz": BUILTIN_BUNDLE, "cmd": COMMAND_BUNDLE}
 CASES = sorted(p.name for p in CASES_DIR.iterdir() if (p / "case.json").is_file())
 
 # case -> why this front-end does not run it (none for Python: the cases were written from it)
@@ -89,6 +91,8 @@ def test_case(name):
               "registries": {ns: REGISTRIES[ns] for ns in case.get("registries", ["fake"])},
               "answers": case.get("answers", {}),
               "previous_stacks": hello.get("previous_stacks")}
+    if "cmd" in kwargs["registries"]:  # hello's marks of the cmd registry (the engine's HELLO_MARKS)
+        kwargs["builtins"], kwargs["code"] = {"cmd": "command"}, {"cmd": []}
     if "lock" in case:
         kwargs["lock"] = CASES_DIR / name / case["lock"]
     expect = case["expect"]

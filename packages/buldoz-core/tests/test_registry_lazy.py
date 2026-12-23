@@ -132,3 +132,65 @@ def test_function_entries_are_read_and_hash_checked(tmp_path):
     with pytest.raises(RegistryError) as excinfo:
         Bundle.open(copy).function_entry("fake::split")
     assert excinfo.value.diagnostics[0].code == "registry.entry_hash_mismatch"
+
+
+def test_function_entries_are_validated_against_the_schema_and_its_rules(tmp_path):
+    """20 FN4 (decided 12-23): buldoz-core validates a function entry it reads
+    against function-entry.schema.json and the schema's semantic rules, as the
+    engine does, and reads it once."""
+    import shutil
+
+    import pytest
+
+    from buldoz_core.hashing import digest_bytes
+    from buldoz_core.jcs import canonicalize
+    from buldoz_core.registry import RegistryError, function_rules
+
+    def rewrite(ref: str, change) -> Bundle:
+        """A copy of the fake bundle whose ``ref`` entry is changed, its hashes redone."""
+        copy = tmp_path / f"fake-{len(list(tmp_path.iterdir()))}"
+        shutil.copytree(FAKE, copy)
+        index = json.loads((copy / "index.json").read_text())
+        old = copy / "functions" / (index[ref].split(":", 1)[1] + ".json")
+        entry = json.loads(old.read_text())
+        change(entry)
+        old.unlink()
+        data = canonicalize(entry)
+        index[ref] = digest_bytes(data)
+        (copy / "functions" / (index[ref].split(":", 1)[1] + ".json")).write_bytes(data)
+        (copy / "index.json").write_bytes(canonicalize(index))
+        manifest = json.loads((copy / "manifest.json").read_text())
+        manifest["root"] = digest_bytes(canonicalize(index))
+        (copy / "manifest.json").write_bytes(canonicalize(manifest))
+        return Bundle.open(copy)
+
+    reads = []
+    bundle = Bundle.open(FAKE)
+    bundle.on_read = reads.append
+    assert bundle.function_entry("fake::split") is bundle.function_entry("fake::split") and len(reads) == 1
+
+    with pytest.raises(RegistryError) as excinfo:  # the schema: an unknown key
+        rewrite("fake::split", lambda e: e.update(extra=1)).function_entry("fake::split")
+    assert [d.code for d in excinfo.value.diagnostics] == ["registry.entry_invalid"]
+    assert "extra" in excinfo.value.diagnostics[0].message
+
+    def two_variadics(entry):
+        entry["params"] = [dict(entry["params"][0], variadic=True), *entry["params"]]
+
+    with pytest.raises(RegistryError) as excinfo:  # a rule: a variadic parameter that is not the last
+        rewrite("fake::concat", two_variadics).function_entry("fake::concat")
+    messages = [d.message for d in excinfo.value.diagnostics]
+    assert any("variadic but not the last" in m for m in messages)
+    assert any("two parameters named" in m for m in messages)
+
+    with pytest.raises(RegistryError) as excinfo:  # the entry is another function than its index key
+        rewrite("fake::split", lambda e: e.update(function="fake::other")).function_entry("fake::split")
+    assert excinfo.value.diagnostics[0].code == "registry.entry_type_mismatch"
+
+    entry = bundle.function_entry("fake::split")
+    assert function_rules(entry, ns="fake") == []
+    assert [d.message for d in function_rules(entry, ns="aws")] == ["fake::split is not in namespace 'aws'"]
+    assert function_rules({**entry, "function": "fake::split@1"})[0].message.startswith(
+        "fake::split@1: only built-in")
+    assert function_rules({**entry, "function": "buldoz::split"})[0].message.startswith(
+        "buldoz::split: a built-in function carries its version")

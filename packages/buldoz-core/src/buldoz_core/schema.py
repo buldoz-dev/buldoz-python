@@ -50,6 +50,7 @@ FAST = jsonschema_rs is not None
 _PACKAGED = {
     "ir": ("ir.schema.json", ()),
     "registry-entry": ("registry-entry.schema.json", ()),
+    "function-entry": ("function-entry.schema.json", ()),
     "plan": ("plan.schema.json", ("ir.schema.json", "registry-entry.schema.json", "permissions.schema.json")),
     "tfmap": ("tfmap.schema.json", ()),
     "tf-address-map": ("tf-address-map.schema.json", ()),
@@ -66,7 +67,7 @@ def packaged_schema(file_name: str) -> dict[str, Any]:
 @cache
 def validator(name: str) -> Validator:
     """The shared validator of a packaged schema: ``"ir"``, ``"registry-entry"``,
-    ``"plan"`` (its ``$ref``\\ s to the IR, registry-entry and permissions
+    ``"function-entry"`` (20 § Function entry), ``"plan"`` (its ``$ref``\\ s to the IR, registry-entry and permissions
     schemas are resolved locally), ``"tfmap"`` or ``"tf-address-map"``
     (11 § Terraform map, docs/plan/tf-convert.md)."""
     file_name, refs = _PACKAGED[name]

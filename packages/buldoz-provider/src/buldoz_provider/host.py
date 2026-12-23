@@ -65,6 +65,14 @@ every sensitive value an operation received (a sensitive input) or returned
 (a sensitive output) is replaced by ``<redacted>`` in what the provider
 prints or logs (19 § Secrets); the engine captures that output as log lines
 (15 § Redaction applies there too).
+
+Action tags (19 § The worker, decided 12-23): with ``"action_tags": true`` in
+its declaration, every line the worker writes while it serves an ``Apply``
+— from the thread serving it: ``ctx.log``, ``print``, ``bdz.Command``'s
+output — starts with ``[bdz:<tag>] `` (``<tag>``: the first 16 characters of
+the request's ``client_token``), and the end of the ``Apply`` is the bare
+line ``[bdz:<tag>]``, written before the answer. The engine folds each
+action's lines under it in its apply output, with no protocol change.
 """
 
 from __future__ import annotations
@@ -89,7 +97,7 @@ import grpc
 from .extension import Extension
 
 __all__ = ["ProjectCloud", "ProjectExtension", "ProjectHost", "ProjectUpgrades", "RedactingStream", "SecretValues",
-           "collect_types", "load_boundary", "main", "pid_of", "worker_tmp"]
+           "action_tag", "collect_types", "load_boundary", "main", "pid_of", "worker_tmp"]
 
 # Ownership codec of a project provider (03 § Ownership codec): the generic
 # "buldoz:" keys, values of any printable character (the tag map is the
@@ -218,17 +226,55 @@ class SecretValues:
         return text
 
 
+# The action the current thread serves (module docstring, action tags):
+# ``tag`` and whether its next write starts a line.
+_action = threading.local()
+_TAG_CHARS = frozenset("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_")
+_TAG_LEN = 16
+
+
+def action_tag(client_token: str) -> str | None:
+    """The tag of an ``Apply`` (its client token's first characters), or None."""
+    tag = (client_token or "")[:_TAG_LEN]
+    return tag if tag and set(tag) <= _TAG_CHARS else None
+
+
 class RedactingStream:
     """A text stream writing through ``SecretValues.redact`` (the worker's
-    stdout/stderr, 19 § Secrets)."""
+    stdout/stderr, 19 § Secrets), each line prefixed with the action tag of
+    the thread writing it, if any."""
 
     def __init__(self, stream: Any, secrets: SecretValues):
         self._stream = stream
         self._secrets = secrets
 
     def write(self, text: str) -> int:
-        self._stream.write(self._secrets.redact(text))
+        out = self._secrets.redact(text)
+        tag = getattr(_action, "tag", None)
+        if tag and out:
+            pieces = []
+            for piece in out.splitlines(keepends=True):
+                if getattr(_action, "at_start", True):
+                    pieces.append(f"[bdz:{tag}] ")
+                pieces.append(piece)
+                _action.at_start = piece.endswith("\n")
+            out = "".join(pieces)
+        self._stream.write(out)
         return len(text)
+
+    def begin(self, tag: str) -> None:
+        """The current thread serves the ``Apply`` tagged ``tag``."""
+        _action.tag, _action.at_start = tag, True
+
+    def end(self, tag: str) -> None:
+        """The ``Apply`` is done: its end line, before the answer."""
+        pending = not getattr(_action, "at_start", True)
+        _action.tag, _action.at_start = None, True
+        self._stream.write(("\n" if pending else "") + f"[bdz:{tag}]\n")
+        try:
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
 
     def writelines(self, lines: Iterable[str]) -> None:
         for line in lines:
@@ -370,13 +416,25 @@ class ProjectCloud:
 class ProjectExtension(Extension):
     """``buldoz.v1.Extension`` of a project provider (module docstring)."""
 
-    def __init__(self, kind: str, entries: Mapping[str, Mapping[str, Any]], cloud: ProjectCloud):
+    def __init__(self, kind: str, entries: Mapping[str, Mapping[str, Any]], cloud: ProjectCloud,
+                 tags: RedactingStream | None = None):
         from buldoz_core.hashing import digest
 
         super().__init__(cloud.registry, {name: digest(entry) for name, entry in entries.items()})  # type: ignore[arg-type]
         self.kind = kind
         self.entries = dict(entries)
         self.project = cloud
+        self.tags = tags  # the stream tagging an Apply's lines (action tags), when the engine asks
+
+    def Apply(self, request, context):  # noqa: N802
+        tag = action_tag(request.client_token) if self.tags is not None else None
+        if tag is None:
+            return super().Apply(request, context)
+        self.tags.begin(tag)
+        try:
+            return super().Apply(request, context)
+        finally:
+            self.tags.end(tag)
 
     # -- hooks of extension.Extension ----------------------------------------------
 
@@ -571,14 +629,14 @@ class ProjectHost:
 
     def __init__(self, kind: str, entries: dict[str, dict[str, Any]], classes: Mapping[str, type] | None = None,
                  tmp: Path | None = None, secrets: SecretValues | None = None, root: Path | None = None,
-                 code: Iterable[Path] = ()):
+                 code: Iterable[Path] = (), tags: RedactingStream | None = None):
         self.kind = kind
         self.entries = entries
         if tmp is None:
             tmp = Path(tempfile.mkdtemp(prefix=f"bdz-{kind}-"))
             atexit.register(shutil.rmtree, tmp, True)
         self.cloud = ProjectCloud(kind, classes or {}, _Entries(entries), tmp, secrets, root=root, code=code)
-        self.servicer = ProjectExtension(kind, entries, self.cloud)
+        self.servicer = ProjectExtension(kind, entries, self.cloud, tags)
         self.upgrades = ProjectUpgrades(self.cloud)
 
     def describe(self) -> Any:
@@ -675,8 +733,9 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         return 2
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
+    tags = sys.stderr if declaration.get("action_tags") is True else None  # the engine folds the lines (19)
     host = ProjectHost(kind, entries, {f"{kind}:{cls.__name__}": cls for cls in types}, tmp=tmp, secrets=secrets,
-                       root=root, code=code)
+                       root=root, code=code, tags=tags)
     from .goplugin import serve
 
     sys.stdout = handshake
