@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import itertools
 import json
+import types
 from typing import Any
 
 import pytest
@@ -78,7 +79,8 @@ class Cloud:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.pending, self.polls = pending, polls
         self.put_tags = put_tags  # the tags step replaces the whole tag set (S3 PutBucketTagging)
-        self.fail: dict[str, CloudError] = {}  # op -> the error its next call raises
+        # op -> the error its next call raises, or the errors its next calls raise, in turn
+        self.fail: dict[str, CloudError | list[CloudError]] = {}
         self._ops: dict[str, list[Any]] = {}
         self._ids = itertools.count(1)
 
@@ -98,7 +100,15 @@ class Cloud:
         self.calls.append((op, params))
         key = f"{op}:{params['step']}" if params.get("step") else op
         if key in self.fail:
-            raise self.fail.pop(key)
+            queued = self.fail[key]
+            if not isinstance(queued, list):
+                raise self.fail.pop(key)
+            error = queued.pop(0)
+            if not queued:
+                del self.fail[key]
+            raise error
+        if op == "whoami":
+            return {"identity": {"account": INSTANCE["account"], "partition": "fake"}, "principal": "fake:me"}
         if op == "config":
             return {"extension": True, **({"update_applied": True} if self.update_applied else {})}
         if op == "create":
@@ -177,6 +187,37 @@ def _poll(ext: _Ext, token: str, type_name: str = "fake:Db") -> pb.OperationResu
 
 def _tags(cloud: Cloud, ident: str) -> dict[str, str]:
     return {t["Key"]: t["Value"] for t in cloud.objects[ident].get("Tags") or []}
+
+
+def _errors(times: int, error_class: str, code: str, **extra: Any) -> list[CloudError]:
+    """``times`` failures in a row (``Cloud.fail``)."""
+    return [CloudError({"class": error_class, "code": code, "message": f"{code} #{n}", **extra})
+            for n in range(times)]
+
+
+class Clock:
+    """``plain``'s clock: ``sleep`` moves ``monotonic`` on and records the pause."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch) -> Clock:
+    """A fake clock for ``plain`` (nobody waits), its jitter at the ceiling
+    (``random.uniform(0, b)`` → ``b``) so the pauses are known."""
+    fake = Clock()
+    monkeypatch.setattr(plain_module, "time", types.SimpleNamespace(monotonic=fake.monotonic, sleep=fake.sleep))
+    monkeypatch.setattr(plain_module, "random", types.SimpleNamespace(uniform=lambda a, b: b))
+    return fake
 
 
 # ---------------------------------------------------------------------------- finding 3: nested paths
@@ -465,14 +506,14 @@ def _plain_create(plain: _Plain, tags: list[dict[str, str]] | None = None,
 
 
 @pytest.mark.parametrize("wire", [plain_module.JSON, plain_module.MSGPACK])
-def test_plain_create_whose_read_back_fails_keeps_the_object_in_state(registry, wire):
+def test_plain_create_whose_read_back_fails_keeps_the_object_in_state(registry, wire, clock):
     """Simulation (plain mode, seeds 23 and 40): the create made the object,
     the read right after it failed. The answer is the error with the
     identifier-only state, never a null state (the object outside state,
     created again on retry): Terraform and the engine's plain path take it
     as made (tainted)."""
-    cloud = Cloud()
-    cloud.fail["read"] = CloudError({"class": "Throttled", "code": "Throttling", "message": "slow down"})
+    cloud = Cloud()  # throttled for longer than the retries inside last
+    cloud.fail["read"] = _errors(100, "Throttled", "Throttling")
     plain = _Plain(registry, cloud)
     response = _plain_create(plain, wire=wire)
     assert [d.summary for d in response.diagnostics] == ["Throttled: Throttling"]
@@ -482,10 +523,10 @@ def test_plain_create_whose_read_back_fails_keeps_the_object_in_state(registry, 
     assert cloud.objects["id-1"]["Name"] == "n"
 
 
-def test_plain_create_whose_tag_call_and_read_back_fail_keeps_the_object_in_state(registry):
+def test_plain_create_whose_tag_call_and_read_back_fail_keeps_the_object_in_state(registry, clock):
     cloud = Cloud()
     cloud.fail["tag"] = CloudError({"class": "Forbidden", "code": "AccessDenied", "message": "no tagging"})
-    cloud.fail["read"] = CloudError({"class": "Transient", "code": "InternalError", "message": "5xx"})
+    cloud.fail["read"] = _errors(4, "Transient", "InternalError")  # one more than the resends inside
     response = _plain_create(_Plain(registry, cloud), tags=[{"Key": "k", "Value": "v"}])
     assert [d.summary for d in response.diagnostics] == ["Forbidden: AccessDenied", "Transient: InternalError"]
     assert from_dv(response.new_state)["Id"] == "id-1"
@@ -613,3 +654,252 @@ def test_plain_dynamic_values_keep_their_wire_type(tmp_path):
 
     read = plain.ReadResource(tf.ReadResource.Request(type_name="fake_dyn", current_state=response.new_state), None)
     assert not read.diagnostics and from_dv(read.new_state, t)["Value"] == value
+
+
+# ---------------------------------------------------------------------------- retries inside (real AWS 12-23)
+# A plain ApplyResourceChange is sent once (no client token): IAM answered an
+# update "Throttling (Rate exceeded)", and the kit's plain lifecycle failed on
+# it. The plain surface sends a throttled (or, when safe, transient) cloud call
+# again itself (plain module docstring § Retries inside).
+
+_ROW = {"Id": "id-1", "Name": "n", "Secret": None, "Net": None, "Endpoint": "e1", "Tags": None}
+
+
+def _seed(cloud: Cloud) -> None:
+    cloud.objects["id-1"] = {"Id": "id-1", "Name": "n", "Endpoint": "e1"}
+
+
+def _plain_update(plain: _Plain, name: str = "m") -> tf.ApplyResourceChange.Response:
+    planned = {**_ROW, "Name": name}
+    config = {**{k: None for k in _ROW}, "Name": name}
+    return plain.ApplyResourceChange(tf.ApplyResourceChange.Request(
+        type_name="fake_db", prior_state=dv(_ROW), planned_state=dv(planned), config=dv(config)), None)
+
+
+def _plain_delete(plain: _Plain) -> tf.ApplyResourceChange.Response:
+    return plain.ApplyResourceChange(tf.ApplyResourceChange.Request(
+        type_name="fake_db", prior_state=dv(_ROW), planned_state=dv(None), config=dv(None)), None)
+
+
+def _plain_read(plain: _Plain, context: Any = None) -> tf.ReadResource.Response:
+    return plain.ReadResource(tf.ReadResource.Request(type_name="fake_db", current_state=dv(_ROW)), context)
+
+
+def _ops(cloud: Cloud, op: str) -> int:
+    return sum(1 for o, _ in cloud.calls if o == op)
+
+
+def test_plain_create_throttled_is_sent_again_and_makes_one_object(registry, clock):
+    cloud = Cloud()
+    cloud.fail["create"] = _errors(2, "Throttled", "Throttling")
+    response = _plain_create(_Plain(registry, cloud))
+    assert not response.diagnostics
+    assert from_dv(response.new_state)["Id"] == "id-1" and list(cloud.objects) == ["id-1"]
+    assert _ops(cloud, "create") == 3
+    assert clock.sleeps == [0.25, 0.5]  # the jitter's ceilings: 0.25 s doubling
+
+
+def test_plain_retry_pauses_double_up_to_4_s(registry, clock):
+    cloud = Cloud()
+    cloud.fail["create"] = _errors(7, "Throttled", "Throttling")
+    assert not _plain_create(_Plain(registry, cloud)).diagnostics
+    assert clock.sleeps == [0.25, 0.5, 1.0, 2.0, 4.0, 4.0, 4.0]
+
+
+def test_plain_retry_honours_retry_after(registry, clock):
+    cloud = Cloud()
+    cloud.fail["create"] = _errors(2, "Throttled", "RequestLimitExceeded", retry_after=1.5)
+    assert not _plain_create(_Plain(registry, cloud)).diagnostics
+    assert clock.sleeps == [1.5, 1.5]
+
+
+def test_plain_update_throttled_is_sent_again(registry, clock):
+    cloud = Cloud()
+    _seed(cloud)
+    cloud.fail["update"] = _errors(3, "Throttled", "Throttling")
+    response = _plain_update(_Plain(registry, cloud))
+    assert not response.diagnostics
+    assert from_dv(response.new_state)["Name"] == "m" and cloud.objects["id-1"]["Name"] == "m"
+    assert _ops(cloud, "update") == 4
+
+
+def test_plain_delete_throttled_is_sent_again(registry, clock):
+    cloud = Cloud()
+    _seed(cloud)
+    cloud.objects["id-2"] = {"Id": "id-2"}
+
+    def delete(op: str, /, **params: Any) -> Any:  # the in-memory cloud has no delete
+        params.pop("auth", None)
+        cloud.calls.append((op, params))
+        if op != "delete":
+            raise AssertionError(op)
+        if cloud.fail.get("delete"):
+            queued = cloud.fail["delete"]
+            raise queued.pop(0)
+        if params["identifier"]["Id"] not in cloud.objects:
+            raise CloudError({"class": "NotFound", "code": "NoSuch", "message": "gone"})
+        del cloud.objects[params["identifier"]["Id"]]
+        return {"done": {}}
+
+    cloud.cloud = delete  # type: ignore[method-assign]
+    cloud.fail["delete"] = _errors(2, "Throttled", "Throttling")
+    response = _plain_delete(_Plain(registry, cloud))
+    assert not response.diagnostics and from_dv(response.new_state) is None
+    assert "id-1" not in cloud.objects and _ops(cloud, "delete") == 3
+
+
+def test_plain_delete_transient_is_sent_again_and_a_lost_answer_is_success(registry, clock):
+    """A delete carried out whose answer was lost (Transient): sent again, it
+    answers NotFound — already gone is success."""
+    cloud = Cloud()
+    _seed(cloud)
+    sent: list[str] = []
+
+    def delete(op: str, /, **params: Any) -> Any:
+        sent.append(op)
+        if len(sent) == 1:  # carried out, then the connection reset
+            del cloud.objects["id-1"]
+            raise CloudError({"class": "Transient", "code": "ConnectionReset", "message": "reset"})
+        raise CloudError({"class": "NotFound", "code": "NoSuch", "message": "gone"})
+
+    cloud.cloud = delete  # type: ignore[method-assign]
+    response = _plain_delete(_Plain(registry, cloud))
+    assert not response.diagnostics and from_dv(response.new_state) is None
+    assert sent == ["delete", "delete"]
+
+
+def test_plain_read_throttled_or_transient_is_sent_again(registry, clock):
+    cloud = Cloud()
+    _seed(cloud)
+    cloud.fail["read"] = [*_errors(1, "Throttled", "Throttling"), *_errors(2, "Transient", "ConnectTimeout")]
+    response = _plain_read(_Plain(registry, cloud))
+    assert not response.diagnostics and from_dv(response.new_state)["Name"] == "n"
+    assert _ops(cloud, "read") == 4
+
+
+def test_plain_import_and_data_source_throttled_are_sent_again(registry, clock):
+    cloud = Cloud()
+    _seed(cloud)
+    plain = _Plain(registry, cloud)
+    cloud.fail["read"] = _errors(2, "Throttled", "Throttling")
+    imported = plain.ImportResourceState(tf.ImportResourceState.Request(type_name="fake_db", id="id-1"), None)
+    assert not imported.diagnostics and from_dv(imported.imported_resources[0].state)["Name"] == "n"
+    cloud.fail["whoami"] = _errors(2, "Throttled", "Throttling")
+    who = plain.ReadDataSource(tf.ReadDataSource.Request(type_name="fake_caller_identity", config=dv({})), None)
+    assert not who.diagnostics and from_dv(who.state)["account"] == INSTANCE["account"]
+
+
+def test_plain_throttled_past_the_budget_answers_the_last_error(registry, clock):
+    cloud = Cloud()
+    cloud.fail["create"] = _errors(1000, "Throttled", "Throttling")
+    response = _plain_create(_Plain(registry, cloud))
+    [diag] = response.diagnostics
+    assert diag.summary == "Throttled: Throttling"  # what the engine's table classifies, unchanged
+    sent = _ops(cloud, "create")
+    assert diag.detail.startswith(f"Throttling #{sent - 1} (gave up after {sent} attempts in ")
+    assert from_dv(response.new_state) is None and not cloud.objects
+    assert sum(clock.sleeps) <= 60.0 and sum(clock.sleeps) + 4.0 > 60.0  # the budget, spent
+
+
+def test_plain_retry_after_past_the_budget_is_not_waited_for(registry, clock):
+    cloud = Cloud()
+    cloud.fail["create"] = _errors(1, "Throttled", "Throttling", retry_after=300)
+    response = _plain_create(_Plain(registry, cloud))
+    assert [d.summary for d in response.diagnostics] == ["Throttled: Throttling"]
+    assert clock.sleeps == [] and _ops(cloud, "create") == 1
+
+
+class _Context:
+    """A gRPC server context: the caller's deadline."""
+
+    def __init__(self, remaining: float) -> None:
+        self.remaining = remaining
+
+    def time_remaining(self) -> float:
+        return self.remaining
+
+
+def test_plain_retries_stop_before_the_callers_grpc_deadline(registry, clock):
+    """The engine reads with a 30 s call timeout: the answer must reach it
+    before it gives up on the RPC (DEADLINE_EXCEEDED says nothing)."""
+    cloud = Cloud()
+    _seed(cloud)
+    cloud.fail["read"] = _errors(1000, "Throttled", "Throttling")
+    response = _plain_read(_Plain(registry, cloud), _Context(10.0))
+    assert [d.summary for d in response.diagnostics] == ["Throttled: Throttling"]
+    assert sum(clock.sleeps) <= 10.0 - plain_module._DEADLINE_MARGIN_S  # noqa: SLF001
+    assert plain_module._rpc.end is None  # noqa: SLF001 - reset after the RPC
+
+
+def test_plain_create_transient_is_not_sent_again(registry, clock):
+    """It may have made the object, and no client token reaches the plain
+    surface to find it by: a second create could make a second one."""
+    cloud = Cloud()
+    cloud.fail["create"] = _errors(1, "Transient", "InternalError")
+    response = _plain_create(_Plain(registry, cloud))
+    assert [d.summary for d in response.diagnostics] == ["Transient: InternalError"]
+    assert response.diagnostics[0].detail == "InternalError #0"  # sent once: no "gave up after"
+    assert _ops(cloud, "create") == 1 and clock.sleeps == []
+
+
+def test_plain_update_transient_is_sent_again_three_times_at_most(registry, clock):
+    cloud = Cloud()
+    _seed(cloud)
+    cloud.fail["update"] = _errors(3, "Transient", "InternalError")
+    assert not _plain_update(_Plain(registry, cloud)).diagnostics
+    assert _ops(cloud, "update") == 4
+    cloud.fail["update"] = _errors(4, "Transient", "InternalError")
+    calls = _ops(cloud, "update")
+    response = _plain_update(_Plain(registry, cloud), name="o")
+    assert [d.summary for d in response.diagnostics] == ["Transient: InternalError"]
+    assert "gave up after 4 attempts" in response.diagnostics[0].detail
+    assert _ops(cloud, "update") - calls == 4
+
+
+def test_plain_create_then_tag_transient_tag_call_is_sent_again(registry, clock):
+    """The tag call after a create is put-style: sent again on Transient."""
+    cloud = Cloud()
+    cloud.fail["tag"] = _errors(1, "Transient", "InternalError")
+    response = _plain_create(_Plain(registry, cloud), tags=[{"Key": "k", "Value": "v"}])
+    assert not response.diagnostics and _tags(cloud, "id-1") == {"k": "v"}
+    assert _ops(cloud, "create") == 1 and _ops(cloud, "tag") == 2
+
+
+def test_plain_expired_credentials_are_not_sent_again(registry, clock):
+    """Only the caller can refresh them (05 § Errors in fallback: a credential refresh)."""
+    cloud = Cloud()
+    _seed(cloud)
+    cloud.fail["read"] = _errors(1, "Transient", "ExpiredToken")
+    response = _plain_read(_Plain(registry, cloud))
+    assert [d.summary for d in response.diagnostics] == ["Transient: ExpiredToken"]
+    assert _ops(cloud, "read") == 1
+
+
+def test_the_extension_never_retries_inside(registry, clock):
+    """Its engine retries (05 § Executor details) and drives the rates (AIMD):
+    a throttled call comes back as it is."""
+    cloud = Cloud()
+    cloud.fail["create"] = _errors(1, "Throttled", "Throttling", retry_after=0.5)
+    result = _apply(_Ext(registry, cloud), pb.ApplyRequest.CREATE, {"Name": "n"})
+    assert result.WhichOneof("result") == "error" and result.error.raw.code == "Throttling"
+    assert _ops(cloud, "create") == 1 and clock.sleeps == []
+
+
+def test_plain_list_throttled_is_sent_again(tmp_path, clock):
+    write_bundle(tmp_path, ns="fake", version="1", entries=[
+        _entry("fake:Listed", observe={"bulk": True, "selectors": ["by_ids", "by_owner"]})])
+    sent: list[str] = []
+
+    def cloud(op: str, /, **params: Any) -> Any:
+        sent.append(op)
+        if len(sent) <= 2:
+            raise CloudError({"class": "Throttled", "code": "Throttling", "message": "slow down"})
+        return {"items": [{"pid": "fake/id-1", "identifier": {"Id": "id-1"}, "properties": {"Id": "id-1"}}]}
+
+    plain = _Plain(Registry(tmp_path), Cloud())
+    plain.fake.cloud = cloud  # type: ignore[method-assign]
+    events = list(plain.ListResource(tf.ListResource.Request(type_name="fake_listed", config=dv({})),
+                                     _Context(30.0)))
+    assert [e.display_name for e in events] == ["fake/id-1"] and not events[0].diagnostic
+    assert sent == ["list"] * 3 and clock.sleeps == [0.25, 0.5]
+    assert plain_module._rpc.end is None  # noqa: SLF001 - reset after the stream
