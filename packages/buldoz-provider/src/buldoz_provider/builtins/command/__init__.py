@@ -17,8 +17,10 @@ rebuild from the cloud, 19 § Not observable resources):
 - ``delete`` runs on a delete — taken from ``prior`` (the row's last applied
   inputs), so it runs after the node left the program; absent: delete is
   state-only. It MUST be idempotent (an interrupted delete is run again).
-  A secret in ``environment`` is not available to it: the row keeps only
-  its HMAC (the variable is left out, with a log line).
+  A ``secret`` ref in ``environment`` reaches it: the engine resolves the
+  row's refs again at delete time (19 § Secrets, decided 12-23); a value
+  the engine cannot give back (one derived from a secret, a sensitive
+  literal the program no longer declares) fails the delete, naming it.
 - ``environment``: added to the worker's environment (the engine's
   allowlist plus the entry's ``pass_env``/``env``; the go-plugin and
   ``BULDOZ_*`` variables removed). ``dir``: the working directory, relative
@@ -183,20 +185,24 @@ def _text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _environment(given: Any) -> tuple[dict[str, str], list[str]]:
-    """The declared variables as text, and the names left out: a secret the
-    row keeps only as its HMAC marker (a delete's ``prior``)."""
+def _environment(op: str, given: Any) -> dict[str, str]:
+    """The declared variables as text. A delete's ``prior`` carries the row's
+    secret refs resolved again by the engine (19 § Secrets); a sensitive
+    value still a marker is one the engine could not give back."""
     if given is None:
-        return {}, []
+        return {}
     if not isinstance(given, dict):
         raise project.Invalid(f"environment must be a map of names to values, not {type(given).__name__}")
-    values, dropped = {}, []
+    values = {}
     for name, value in sorted(given.items()):
         if isinstance(value, dict) and "$t" in value:
-            dropped.append(name)
-            continue
+            raise project.Fatal(
+                f"{op}: environment {name} is a sensitive value the engine could not give back (only secret "
+                "refs are resolved again for a delete: a value derived from a secret, or a sensitive literal "
+                "the program no longer declares, is kept in the row only as its HMAC; 19 § Secrets)",
+                code="SecretUnavailable")
         values[str(name)] = _text(value)
-    return values, dropped
+    return values
 
 
 def _workdir(given: Any, ctx: Any) -> Path:
@@ -259,10 +265,7 @@ def _run(op: str, command: Any, inputs: dict[str, Any], prior: dict[str, Any] | 
     if command is None:
         raise project.Invalid(f"no {op} command")
     label = _label(command)
-    environment, dropped = _environment(inputs.get("environment"))
-    if dropped:
-        ctx.log.warning("%s `%s`: %s left out of its environment: a secret is kept in the row only as its "
-                        "HMAC (19 § bdz.Command)", op, label, ", ".join(dropped))
+    environment = _environment(op, inputs.get("environment"))
     cwd = _workdir(inputs.get("dir"), ctx)
     hidden = {s for s in inputs.get("secret_outputs") or [] if s in _STREAMS}
     if isinstance(command, dict):

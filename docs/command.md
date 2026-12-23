@@ -41,7 +41,7 @@ plan applies exactly what was reviewed.
 | `environment` | Variables added to the command's (it inherits the worker's: the engine's allowlist plus the entry's `pass_env`/`env`). A `secret_ref` is resolved at apply, in the worker's memory; the row keeps its HMAC. |
 | `dir` | Working directory, relative to the project root (default the root). |
 | `interpreter` | Runs the string form (default `["/bin/sh", "-c"]`). |
-| `triggers` | Any values: a change plans a replace (`lifecycle.replace_on`). |
+| `triggers` | Any values: a change plans a replace (`lifecycle.replace_on`), the plan naming the trigger (`replace: trigger 2 (db.endpoint) changed`). |
 | `opts` | The usual `ResourceOptions`; `additional_secret_outputs=["stdout"]` also hides that stream from the log. |
 
 A **function** is recorded as `{"call": "module:function"}`: it must be a
@@ -59,8 +59,9 @@ network access `allow.net`.
   refresh, no rebuild from the cloud. It runs once, and again only when its
   inputs or triggers change. The plan marks such actions `not observable`.
 - **`stdout` and `stderr` are recorded, not referencable.** The row keeps
-  their `sha256:` digests, never the text; `bdz apply -v` shows the text
-  (redacted). `cmd.stdout` in the program is an error (`fe.not_referencable`):
+  their `sha256:` digests, never the text. `bdz apply` shows the last 5
+  lines of each command's output under its action, `bdz apply -v` all of
+  them (redacted; `log` events with `--json`). `cmd.stdout` in the program is an error (`fe.not_referencable`):
   a value the program needs is a **data source**
   (`buldoz.data_source`); a script that manages something with state
   deserves **its own project provider** with a real `read`.
@@ -72,10 +73,14 @@ network access `allow.net`.
   (`bdz recover` re-runs nothing); the next plan shows a
   `replace (action interrupted)`: the delete command runs first, then the
   create command.
-- **Secrets in a delete.** The row holds only HMACs of secret values: a
-  delete command does not get a secret variable back (it is left out, with
-  a log line). Pass what a delete needs another way (a secret store the
-  command reads itself).
+- **Secrets in a delete.** The row holds only HMACs of secret values, each
+  keeping its `secret_ref`: the engine resolves those refs again when it
+  runs the delete command (fetched at delete time, never stored), so a
+  `secret_ref` in `environment` reaches the delete too — at its current
+  value. A value the engine cannot give back (one built from a secret, such
+  as an `Output.format` over it, or a sensitive literal the program no
+  longer declares) fails the delete, naming the variable: give a delete
+  command its secrets as plain `secret_ref`s.
 
 ## When to write a project provider instead
 

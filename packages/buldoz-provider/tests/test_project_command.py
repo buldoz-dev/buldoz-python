@@ -2,7 +2,7 @@
 ``buldoz:command`` built-in served by ``python -m buldoz_provider.host`` —
 its compiled entry (not observable, ``timeouts``), argv / shell / callable
 commands, the environment and working directory, the delete command from
-``prior`` (secrets left out), outputs as digests, the text in the worker's
+``prior`` (its secrets resolved again by the engine; a marker refused), outputs as digests, the text in the worker's
 log (hidden when marked), a non-zero exit and the deadline as ``Fatal``, a
 callable outside the ``code`` dirs refused."""
 
@@ -125,13 +125,19 @@ def test_update_and_delete_run_their_commands_from_desired_and_prior(worker, tmp
     updated = props(apply(stub, pb.ApplyRequest.UPDATE, identifier=ident,
                           desired={**inputs, "environment": {"STAGE": "b"}}, prior={**inputs}))
     assert updated["id"] == created["id"]
-    # the delete runs the row's command (the node may be gone): prior, a secret only as its HMAC
-    hmac = {"$t": "hmac", "k": "k1", "v": "abc", "ref": "env:PGPASSWORD"}
+    # the delete runs the row's command (the node may be gone): prior, its secret refs resolved
+    # again by the engine (19 § Secrets, decided 12-23)
     gone = apply(stub, pb.ApplyRequest.DELETE, identifier=ident,
-                 prior={**inputs, "environment": {"STAGE": "b", "PGPASSWORD": hmac}})
+                 prior={**inputs, "environment": {"STAGE": "b", "PGPASSWORD": "s3cret"}})
     assert gone.WhichOneof("result") == "done"
-    assert log.read_text().splitlines() == ["create", "update b", "delete b ."]
-    assert any("PGPASSWORD left out of its environment" in line for line in lines)
+    assert log.read_text().splitlines() == ["create", "update b", "delete b s3cret."]
+    # a marker the engine could not give back (a value derived from a secret): refused, never run without it
+    hmac = {"$t": "hmac", "k": "k1", "v": "abc", "refs": ["env:PGPASSWORD"]}
+    refused = apply(stub, pb.ApplyRequest.DELETE, identifier=ident,
+                    prior={**inputs, "environment": {"STAGE": "b", "PGPASSWORD": hmac}})
+    assert refused.WhichOneof("result") == "error"
+    assert refused.error.raw.code == "SecretUnavailable" and "PGPASSWORD" in refused.error.raw.message
+    assert log.read_text().splitlines() == ["create", "update b", "delete b s3cret."]
     # no delete command: state-only
     assert apply(stub, pb.ApplyRequest.DELETE, identifier=ident, prior={"create": "true"}).WhichOneof(
         "result") == "done"
@@ -244,3 +250,43 @@ def test_builtins_resolve_their_package():
     assert builtin("providers/hooks") is None
     with pytest.raises(BuiltinError):
         builtin("buldoz:other")
+
+
+def test_action_tags_fold_an_applys_lines_when_the_engine_asks(tmp_path):
+    """19 § The worker (decided 12-23): with ``action_tags`` in the
+    declaration, the lines written while serving an ``Apply`` carry its tag
+    (the client token's first 16 characters) and its end is the bare tag line,
+    written before the answer; without a client token nothing is tagged."""
+    root = tmp_path / "project"
+    root.mkdir()
+    decl = tmp_path / "cmd.json"
+    decl.write_text(json.dumps({"kind": "cmd", "project": "buldoz:command", "code": [], "root": str(root),
+                                "allow": {}, "action_tags": True}), "utf-8")
+    lines: list[str] = []
+    client = launch([sys.executable, "-P", "-m", "buldoz_provider.host", str(decl)],
+                    env={**os.environ, "BULDOZ_CMD_REGISTRY": "/nowhere"}, versions=(6,), timeout=30,
+                    on_stderr=lines.append)
+    try:
+        stub = pb_grpc.ExtensionStub(client.channel)
+        req = pb.ApplyRequest(phase=pb.PHASE_APPLY, backend=BACKEND, op=pb.ApplyRequest.CREATE, type=TYPE,
+                              desired=_jv({"create": "echo one; echo two >&2; printf partial"}),
+                              client_token="0123456789abcdef0123456789abcdef")
+        assert stub.Apply(req, timeout=30).WhichOneof("result") == "done"
+        deadline = time.monotonic() + 5
+        while "[bdz:0123456789abcdef]" not in [line.rstrip("\n") for line in lines] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        mine = [line.rstrip("\n") for line in lines if line.startswith("[bdz:0123456789abcdef]")]
+        assert mine[-1] == "[bdz:0123456789abcdef]"  # the end line, last
+        body = [line.removeprefix("[bdz:0123456789abcdef] ") for line in mine[:-1]]
+        assert any(line.endswith("stdout: one") for line in body)
+        assert any(line.endswith("stderr: two") for line in body)
+        assert any(line.endswith("stdout: partial") for line in body)
+        lines.clear()
+        untagged = pb.ApplyRequest(phase=pb.PHASE_APPLY, backend=BACKEND, op=pb.ApplyRequest.CREATE, type=TYPE,
+                                   desired=_jv({"create": "echo three"}))
+        assert stub.Apply(untagged, timeout=30).WhichOneof("result") == "done"
+        time.sleep(0.2)
+        assert any(line.rstrip("\n").endswith("stdout: three") for line in lines)
+        assert not any(line.startswith("[bdz:") for line in lines)
+    finally:
+        assert client.shutdown() == 0
