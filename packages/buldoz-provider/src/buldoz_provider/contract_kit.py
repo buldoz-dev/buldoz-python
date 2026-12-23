@@ -1457,6 +1457,15 @@ def _plain_calls(stub: Any, declared: Any, calls: list[tuple[str, list[Any]]]) -
     return out
 
 
+def _declared_functions(stub: Any) -> Any:
+    """``GetFunctions`` after ``GetProviderSchema``, the order Terraform core
+    (and the engine) asks in: hashicorp/aws 6.75's plugin mux answers every
+    later ``CallFunction`` "Duplicate function" when ``GetFunctions`` is a
+    process's first call."""
+    stub.GetProviderSchema(tf.GetProviderSchema.Request())
+    return stub.GetFunctions(tf.GetFunctions.Request()).functions
+
+
 @_cleaning
 def plain_check_functions(kit: PlainKit) -> None:
     """20 § Purity contract and kit checks, plain: ``GetFunctions`` names
@@ -1479,10 +1488,10 @@ def plain_check_functions(kit: PlainKit) -> None:
     first = None
     fresh = getattr(kit.driver, "fresh_channel", None)
     if fresh is not None and calls:
-        with fresh() as channel:  # never configured: GetFunctions, then the calls
+        with fresh() as channel:  # never configured: the schema, GetFunctions, then the calls
             other = PlainKit(channel, kit.driver, protocol=kit.protocol)
-            first = _plain_calls(other.stub, other.stub.GetFunctions(tf.GetFunctions.Request()).functions, calls)
-    declared = kit.stub.GetFunctions(tf.GetFunctions.Request()).functions
+            first = _plain_calls(other.stub, _declared_functions(other.stub), calls)
+    declared = _declared_functions(kit.stub)
     want = {bare_name(ref): ref for ref in entries}
     require(set(declared) == set(want),
             f"GetFunctions: {sorted(declared)}, the bundle's entries {sorted(want)} (function_entries)")
