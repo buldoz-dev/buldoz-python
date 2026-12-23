@@ -34,11 +34,40 @@ Operation mapping, fallback column). Failures become error ``Diagnostic``s
 whose ``summary`` is ``"<class>: <code>"`` (e.g. ``"Throttled:
 RequestLimitExceeded"``), the text the engine's per-provider pattern table
 classifies (05 § Errors in fallback).
+
+Retries inside (05 § Errors in fallback): tfplugin6 carries no client token,
+so no caller sends an ``ApplyResourceChange`` again (neither Terraform nor
+the contract kit), and the cloud clients do not retry (the extension's
+engine does: 05 § Executor details). Every cloud call of this surface is
+therefore sent again here, the call alone (not the RPC), while it fails:
+
+- ``Throttled``: always — a throttled request was refused, not carried out,
+  so even a create sent again makes one object;
+- ``Transient`` (the request may have been carried out): at most
+  ``_TRANSIENT_RETRIES`` times, and only calls a resend cannot duplicate —
+  reads (``read``, ``list``, ``poll``, ``whoami``), put-style writes
+  (``update``, ``tag``, ``untag``) and ``delete`` (a delete sent again after
+  a lost answer may answer ``NotFound``: success). Never a ``create``: no
+  client token reaches this surface, and the kit's lookup before a resend
+  (05 § Executor details) needs the engine's ownership markers. Never an
+  expired-credentials error either: only the caller can refresh them.
+
+Each pause is the error's ``retry_after``, else jittered exponential
+(uniform in ``[0, min(4 s, 0.25 s · 2^n)]``), within ``_RETRY_BUDGET_S`` per
+call and the RPC's gRPC deadline less ``_DEADLINE_MARGIN_S`` (the engine's
+call timeout: the answer must reach it); a pause that would end past either
+is not taken, and the last error comes back as the diagnostic, its detail
+saying how many attempts were made. The ``Extension`` service never retries:
+its engine does (and drives the rates, AIMD).
 """
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
+import logging
+import random
 import re
 import threading
 import time
@@ -48,7 +77,7 @@ from typing import Any
 
 from . import cty
 from .errors import CloudError
-from .extension import CloudClient
+from .extension import EXPIRED_CREDENTIAL_CODES, CloudClient
 from .functions import Function, Functions
 from .gen.tfplugin6 import tfplugin6_pb2 as tf
 from .gen.tfplugin6 import tfplugin6_pb2_grpc as tf_grpc
@@ -62,6 +91,55 @@ _POLL_INTERVAL = 0.02  # first wait of an LRO poll; doubles up to _MAX_POLL_INTE
 _MAX_POLL_INTERVAL = 5.0
 _LRO_TIMEOUT = 3600.0  # seconds, when the registry entry declares no timeout for the operation
 _ISO_DURATION = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
+
+# Retries inside (module docstring): the contract kit's budget and pauses
+# (THROTTLE_BUDGET_S, TRANSIENT_RETRIES), the engine's full jitter.
+_RETRY_BUDGET_S = 60.0  # how long one cloud call is sent again
+_RETRY_BASE_S, _RETRY_CAP_S = 0.25, 4.0
+_TRANSIENT_RETRIES = 3  # resends of a call answered Transient (4 sends in all)
+_DEADLINE_MARGIN_S = 2.0  # stop retrying this long before the RPC's gRPC deadline
+# calls a resend cannot duplicate (05 § Executor details): reads, put-style writes, deletes
+_TRANSIENT_SAFE = frozenset({"read", "list", "poll", "whoami", "update", "tag", "untag", "delete"})
+_log = logging.getLogger("buldoz.provider.plain")
+_rpc = threading.local()  # ``end``: the running RPC's retry horizon (time.monotonic()), None: no deadline
+
+
+def _rpc_end(context: Any) -> float | None:
+    """Where retries of this RPC's cloud calls stop: its gRPC deadline less the
+    margin; None when the caller set none (Terraform) or there is no context."""
+    remaining = getattr(context, "time_remaining", lambda: None)()
+    return None if remaining is None else time.monotonic() + remaining - _DEADLINE_MARGIN_S
+
+
+def _deadline_bound(method: Callable[..., Any]) -> Callable[..., Any]:
+    """An RPC whose cloud calls retry within its gRPC deadline (``_rpc``)."""
+    if inspect.isgeneratorfunction(method):
+        @functools.wraps(method)
+        def stream(self: Any, request: Any, context: Any) -> Iterator[Any]:
+            previous, _rpc.end = getattr(_rpc, "end", None), _rpc_end(context)
+            try:
+                yield from method(self, request, context)
+            finally:
+                _rpc.end = previous
+        return stream
+
+    @functools.wraps(method)
+    def unary(self: Any, request: Any, context: Any) -> Any:
+        previous, _rpc.end = getattr(_rpc, "end", None), _rpc_end(context)
+        try:
+            return method(self, request, context)
+        finally:
+            _rpc.end = previous
+    return unary
+
+
+def _retryable(op: str, exc: CloudError, transient_sent: int) -> bool:
+    """May this failed call be sent again (module docstring § Retries inside)?"""
+    if exc.error_class == "Throttled":
+        return True
+    return (exc.error_class == "Transient" and op in _TRANSIENT_SAFE and transient_sent < _TRANSIENT_RETRIES
+            and (exc.code or "") not in EXPIRED_CREDENTIAL_CODES
+            and not (getattr(exc, "raw", None) or {}).get("refresh_credentials"))
 
 
 class _LroTimeout(CloudError):
@@ -366,10 +444,43 @@ class Provider(tf_grpc.ProviderServicer):
     def _call(self, op: str, /, **params: Any) -> Any:
         """An operation call, attributed to this instance's credentials (ambient when
         none). A plain provider never learns the engine's phase: ``phase`` is
-        null and ``surface`` says the call came through tfplugin."""
+        null and ``surface`` says the call came through tfplugin. Sent again
+        while it fails ``Throttled`` (or ``Transient``, when safe): module
+        docstring § Retries inside."""
         out = {k: _jsonable(v) for k, v in params.items() if v is not None}
         out["auth"] = {"phase": None, "credentials": self._credentials, "surface": "tfplugin"}
-        return self._cloud().cloud(op, **out)
+        start = time.monotonic()
+        end = start + _RETRY_BUDGET_S
+        rpc_end = getattr(_rpc, "end", None)
+        if rpc_end is not None:
+            end = min(end, rpc_end)
+        attempts = transient_sent = 0
+        while True:
+            attempts += 1
+            try:
+                return self._cloud().cloud(op, **out)
+            except CloudError as exc:
+                if not _retryable(op, exc, transient_sent):
+                    self._gave_up(exc, attempts, start)
+                    raise
+                ceiling = min(_RETRY_CAP_S, _RETRY_BASE_S * 2 ** (attempts - 1))
+                pause = float(exc.retry_after) if exc.retry_after else random.uniform(0.0, ceiling)
+                if time.monotonic() + pause > end:  # the budget or the caller's deadline: answer now
+                    self._gave_up(exc, attempts, start)
+                    raise
+                if exc.error_class == "Transient":
+                    transient_sent += 1
+                _log.info("%s %s: %s %s, retrying in %.2f s (attempt %d)", op, params.get("type") or "",
+                          exc.error_class, exc.code, pause, attempts)
+                time.sleep(pause)
+
+    @staticmethod
+    def _gave_up(exc: CloudError, attempts: int, start: float) -> None:
+        """Say in ``exc``'s message how long it was retried (the diagnostic's
+        detail; the summary, which the engine classifies, is unchanged)."""
+        if attempts > 1 and exc.error_class in ("Throttled", "Transient"):
+            exc.message = (f"{exc.message or ''} (gave up after {attempts} attempts in "
+                           f"{time.monotonic() - start:.1f} s)").lstrip()
 
     # -- value encoding (step 4c) ------------------------------------------------
 
@@ -554,6 +665,7 @@ class Provider(tf_grpc.ProviderServicer):
 
     # -- read ------------------------------------------------------------------------------
 
+    @_deadline_bound
     def ReadResource(self, request, context):  # noqa: N802
         spec = self._spec(request.type_name)
         instance = self._instance
@@ -653,6 +765,7 @@ class Provider(tf_grpc.ProviderServicer):
 
     # -- apply -----------------------------------------------------------------------------
 
+    @_deadline_bound
     def ApplyResourceChange(self, request, context):  # noqa: N802
         spec = self._spec(request.type_name)
         instance = self._instance
@@ -815,6 +928,7 @@ class Provider(tf_grpc.ProviderServicer):
 
     # -- import / list ---------------------------------------------------------------------
 
+    @_deadline_bound
     def ImportResourceState(self, request, context):  # noqa: N802
         spec = self._spec(request.type_name)
         instance = self._instance
@@ -855,6 +969,7 @@ class Provider(tf_grpc.ProviderServicer):
         diags = [_diag("Invalid: UnknownAttribute", f"unknown attribute {k}", k) for k in config if k != "tags"]
         return tf.ValidateListResourceConfig.Response(diagnostics=diags)
 
+    @_deadline_bound
     def ListResource(self, request, context) -> Iterator[tf.ListResource.Event]:  # noqa: N802
         spec = self._spec(request.type_name)
         instance = self._instance
@@ -890,6 +1005,7 @@ class Provider(tf_grpc.ProviderServicer):
             _diag("Invalid: UnknownDataSource", request.type_name)]
         return tf.ValidateDataResourceConfig.Response(diagnostics=diags)
 
+    @_deadline_bound
     def ReadDataSource(self, request, context):  # noqa: N802
         if request.type_name != self.identity_data_source:
             return tf.ReadDataSource.Response(diagnostics=[_diag("Invalid: UnknownDataSource", request.type_name)])

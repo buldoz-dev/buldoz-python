@@ -49,7 +49,9 @@ second object (05 § Executor details):
   (create-then-tag with no client token, natural key or derived identity:
   simulation finding F5) and drivers without the hook: returned as it is;
 - never a plain ``ApplyResourceChange`` (no client token, and a plain
-  Terraform tool does not either: plain providers retry inside).
+  Terraform tool does not either: plain providers retry inside — the SDK's
+  plain surface does, ``buldoz_provider.plain`` § Retries inside — and
+  ``plain_check_fault_diagnostics`` expects a create throttled once to succeed).
 
 Cleanup: every check deletes what it created, pass or fail (``finally``):
 each kit records the objects its creates made (``apply``) and forgets those
@@ -1385,7 +1387,10 @@ def plain_check_secrets(kit: PlainKit) -> None:
 
 @_cleaning
 def plain_check_fault_diagnostics(kit: PlainKit) -> None:
-    """Failures are error diagnostics whose summary carries the provider code (05 § Errors in fallback)."""
+    """Failures are error diagnostics whose summary carries the provider code
+    (05 § Errors in fallback) — but one ``Throttled`` answer: a plain provider
+    sends a throttled call again inside (nobody resends an ApplyResourceChange),
+    so the create succeeds."""
     kit.configure()
     sample = kit.sample("tagged")
     tf_type = kit.driver.tf_type(sample.type)
@@ -1393,8 +1398,14 @@ def plain_check_fault_diagnostics(kit: PlainKit) -> None:
         code = kit.driver.inject("create", sample.type, name)
         config = kit.config(tf_type, sample.desired("fault"))
         plan = kit.plan(tf_type, None, config)
-        with kit.as_is():  # an injected Throttled must come back, not be retried away
+        with kit.as_is():  # the kit asks nothing again: what comes back is the provider's answer
             applied = kit.apply(tf_type, None, plan, config)
+        if name == "Throttled":
+            _no_errors(applied.diagnostics, "create throttled once (a plain provider retries inside)")
+            require(kit.value(applied.new_state, "resource", tf_type) is not None,
+                    "create throttled once: no state (a plain provider retries inside)")
+            kit.cleanup()  # the next class creates the same desired object
+            continue
         errors = _errors(applied.diagnostics)
         require(errors, f"{name}: injected failure not reported as an error diagnostic")
         require(errors[0].summary, f"{name}: empty diagnostic summary")
