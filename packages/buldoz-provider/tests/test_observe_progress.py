@@ -163,3 +163,23 @@ def test_plain_list_resource_follows_pages(registry):
     events = list(plain.ListResource(tf.ListResource.Request(type_name="fake_item", config=dv({})), None))
     assert [e.display_name for e in events] == ["fake/i-1"]
     assert [p.get("next_token") for op, p in cloud.calls if op == "list"] == [None, "1", "2"]
+
+
+def test_steps_reported_from_other_threads_still_rise(registry):
+    """Cloud code reading listed objects on a pool, each task in a copy of the
+    caller's context: every step counted once, in rising order."""
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+
+    class PoolCloud(PagedCloud):
+        def cloud(self, op: str, /, **params: Any) -> Any:
+            if op == "list" and "by_owner" in params["selector"]:
+                contexts = [contextvars.copy_context() for _ in range(64)]
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(lambda c: c.run(progress.step), contexts))
+            return super().cloud(op, **params)
+
+    responses = list(_Ext(registry, PoolCloud(pages=1)).ObserveBatch(
+        pb.ObserveBatchRequest(backend=BACKEND, requests=[_by_owner()]), None))
+    steps = [r.progress.steps for r in responses if r.WhichOneof("result") == "progress"]
+    assert steps == list(range(1, 64 + 3))  # config, 64 reads, the list call

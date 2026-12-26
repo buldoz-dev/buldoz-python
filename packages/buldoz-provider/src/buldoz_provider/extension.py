@@ -392,14 +392,16 @@ class Extension(pb_grpc.ExtensionServicer):
 
         def reporter(rid: int) -> Callable[[], None]:
             steps = 0
+            lock = threading.Lock()  # cloud code may report from its own threads (copied contexts)
 
             def report() -> None:
                 nonlocal steps
                 if stopped.is_set():
                     raise progress.Stopped
-                steps += 1
-                out.put(pb.ObserveBatchResponse(request_id=rid, progress=pb.ObserveBatchResponse.Progress(
-                    steps=steps)))
+                with lock:  # numbered and queued in one go: the steps rise in the stream
+                    steps += 1
+                    out.put(pb.ObserveBatchResponse(request_id=rid, progress=pb.ObserveBatchResponse.Progress(
+                        steps=steps)))
 
             return report
 

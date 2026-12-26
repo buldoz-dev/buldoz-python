@@ -11,7 +11,9 @@ The SDK's ``Extension.ObserveBatch`` reports a step after every call of the
 cloud operation API (``CloudSession.cloud``). Cloud code that makes several
 calls inside one operation (pages of a paginator, a read per listed object)
 calls ``step()`` after each of them; outside an ``ObserveBatch`` request it
-does nothing.
+does nothing. The reporter is a context variable: work handed to other
+threads reports only when run in a copy of the caller's context
+(``contextvars.copy_context().run``, one copy per task).
 
     from buldoz_provider import progress
 
