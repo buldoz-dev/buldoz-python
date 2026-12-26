@@ -980,13 +980,20 @@ class Provider(tf_grpc.ProviderServicer):
             return
         wire = self._wire(request.config)
         config = from_dv(request.config, self._list_type) or {}
+        items: list[dict[str, Any]] = []
+        token = None
         try:
-            found = self._call("list", instance=instance, type=spec.name,
-                               selector={"by_owner": {"tags": config.get("tags") or {}}})
+            while True:  # a listing may answer in pages (``next_token``: extension.list_pages)
+                page = self._call("list", instance=instance, type=spec.name,
+                                  selector={"by_owner": {"tags": config.get("tags") or {}}}, next_token=token)
+                items += page["items"]
+                token = page.get("next_token")
+                if not token or (request.limit and len(items) >= request.limit):
+                    break
         except CloudError as exc:
             yield tf.ListResource.Event(diagnostic=[_cloud_diag(exc)])
             return
-        for n, view in enumerate(found["items"]):
+        for n, view in enumerate(items):
             if request.limit and n >= request.limit:
                 return
             state = self._state(spec, view)

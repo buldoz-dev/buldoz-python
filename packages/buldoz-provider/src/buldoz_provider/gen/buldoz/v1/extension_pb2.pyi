@@ -187,7 +187,7 @@ class FunctionInfo(_message.Message):
     def __init__(self, registry_entry_hash: _Optional[str] = ...) -> None: ...
 
 class Capabilities(_message.Message):
-    __slots__ = ("events", "lro", "unowned_since", "put_secret", "sink_schemes", "kek_schemes", "owned_types", "permissions")
+    __slots__ = ("events", "lro", "unowned_since", "put_secret", "sink_schemes", "kek_schemes", "owned_types", "permissions", "observe_progress")
     EVENTS_FIELD_NUMBER: _ClassVar[int]
     LRO_FIELD_NUMBER: _ClassVar[int]
     UNOWNED_SINCE_FIELD_NUMBER: _ClassVar[int]
@@ -196,6 +196,7 @@ class Capabilities(_message.Message):
     KEK_SCHEMES_FIELD_NUMBER: _ClassVar[int]
     OWNED_TYPES_FIELD_NUMBER: _ClassVar[int]
     PERMISSIONS_FIELD_NUMBER: _ClassVar[int]
+    OBSERVE_PROGRESS_FIELD_NUMBER: _ClassVar[int]
     events: bool
     lro: bool
     unowned_since: bool
@@ -204,7 +205,8 @@ class Capabilities(_message.Message):
     kek_schemes: _containers.RepeatedScalarFieldContainer[str]
     owned_types: bool
     permissions: PermissionsCapability
-    def __init__(self, events: _Optional[bool] = ..., lro: _Optional[bool] = ..., unowned_since: _Optional[bool] = ..., put_secret: _Optional[bool] = ..., sink_schemes: _Optional[_Iterable[str]] = ..., kek_schemes: _Optional[_Iterable[str]] = ..., owned_types: _Optional[bool] = ..., permissions: _Optional[_Union[PermissionsCapability, _Mapping]] = ...) -> None: ...
+    observe_progress: bool
+    def __init__(self, events: _Optional[bool] = ..., lro: _Optional[bool] = ..., unowned_since: _Optional[bool] = ..., put_secret: _Optional[bool] = ..., sink_schemes: _Optional[_Iterable[str]] = ..., kek_schemes: _Optional[_Iterable[str]] = ..., owned_types: _Optional[bool] = ..., permissions: _Optional[_Union[PermissionsCapability, _Mapping]] = ..., observe_progress: _Optional[bool] = ...) -> None: ...
 
 class PermissionsCapability(_message.Message):
     __slots__ = ("requirements", "render_formats", "check", "condition_kinds")
@@ -392,7 +394,7 @@ class Inventory(_message.Message):
     def __init__(self, filter: _Optional[_Union[JsonValue, _Mapping]] = ...) -> None: ...
 
 class ObserveBatchResponse(_message.Message):
-    __slots__ = ("request_id", "observation", "absent", "partial", "done")
+    __slots__ = ("request_id", "observation", "absent", "partial", "done", "progress")
     class Absent(_message.Message):
         __slots__ = ("identifier",)
         IDENTIFIER_FIELD_NUMBER: _ClassVar[int]
@@ -406,17 +408,24 @@ class ObserveBatchResponse(_message.Message):
     class Done(_message.Message):
         __slots__ = ()
         def __init__(self) -> None: ...
+    class Progress(_message.Message):
+        __slots__ = ("steps",)
+        STEPS_FIELD_NUMBER: _ClassVar[int]
+        steps: int
+        def __init__(self, steps: _Optional[int] = ...) -> None: ...
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
     OBSERVATION_FIELD_NUMBER: _ClassVar[int]
     ABSENT_FIELD_NUMBER: _ClassVar[int]
     PARTIAL_FIELD_NUMBER: _ClassVar[int]
     DONE_FIELD_NUMBER: _ClassVar[int]
+    PROGRESS_FIELD_NUMBER: _ClassVar[int]
     request_id: int
     observation: Observation
     absent: ObserveBatchResponse.Absent
     partial: ObserveBatchResponse.Partial
     done: ObserveBatchResponse.Done
-    def __init__(self, request_id: _Optional[int] = ..., observation: _Optional[_Union[Observation, _Mapping]] = ..., absent: _Optional[_Union[ObserveBatchResponse.Absent, _Mapping]] = ..., partial: _Optional[_Union[ObserveBatchResponse.Partial, _Mapping]] = ..., done: _Optional[_Union[ObserveBatchResponse.Done, _Mapping]] = ...) -> None: ...
+    progress: ObserveBatchResponse.Progress
+    def __init__(self, request_id: _Optional[int] = ..., observation: _Optional[_Union[Observation, _Mapping]] = ..., absent: _Optional[_Union[ObserveBatchResponse.Absent, _Mapping]] = ..., partial: _Optional[_Union[ObserveBatchResponse.Partial, _Mapping]] = ..., done: _Optional[_Union[ObserveBatchResponse.Done, _Mapping]] = ..., progress: _Optional[_Union[ObserveBatchResponse.Progress, _Mapping]] = ...) -> None: ...
 
 class Observation(_message.Message):
     __slots__ = ("pid", "identifier", "type", "properties", "tags", "etag", "observed_at", "via", "created_at")

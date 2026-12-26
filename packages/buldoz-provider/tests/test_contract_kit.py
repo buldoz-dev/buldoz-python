@@ -312,3 +312,20 @@ def test_plain_transient_diagnostics_are_sent_again_except_apply(monkeypatch):
     assert ck._retryable_diagnostic(tf.ReadResource.Response(diagnostics=[other])) is None
     warning = tf.Diagnostic(severity=tf.Diagnostic.WARNING, summary="Transient: retried")
     assert ck._retryable_diagnostic(tf.ReadResource.Response(diagnostics=[warning])) is None
+
+
+def _progress(steps: int) -> pb.ObserveBatchResponse:
+    return pb.ObserveBatchResponse(request_id=1, progress=pb.ObserveBatchResponse.Progress(steps=steps))
+
+
+def test_observe_leaves_progress_out_once_checked():
+    """05 § observe, silence timeout: Progress before the Done, its steps rising."""
+    done = pb.ObserveBatchResponse(request_id=1, done=pb.ObserveBatchResponse.Done())
+    kit = _kit(Stub(ObserveBatch=[iter([_progress(1), _progress(2), done])]))
+    assert kit.observe(pb.ObserveRequest(request_id=1)) == {1: [done]}
+
+    for bad, message in (([_progress(2), _progress(2), done], "steps must rise"),
+                         ([done, _progress(1)], "results after Done")):
+        kit = _kit(Stub(ObserveBatch=[iter(bad)]))
+        with pytest.raises(ck.ContractViolation, match=message):
+            kit.observe(pb.ObserveRequest(request_id=1))

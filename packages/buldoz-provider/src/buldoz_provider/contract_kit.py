@@ -510,12 +510,20 @@ class Kit(_Throttling):
         raise ContractViolation(f"operation on {type_name} still pending after {max_polls} polls")
 
     def observe(self, *requests: pb.ObserveRequest) -> dict[int, list[pb.ObserveBatchResponse]]:
+        """The results of each request, its ``Progress`` messages left out once
+        checked (05 § observe, silence timeout: before its Done, steps rising)."""
         out: dict[int, list[pb.ObserveBatchResponse]] = {r.request_id: [] for r in requests}
+        steps: dict[int, int] = {}
         for response in self.stub.ObserveBatch(pb.ObserveBatchRequest(
                 phase=pb.PHASE_OBSERVE, backend=self.backend, requests=list(requests))):
             require(response.request_id in out, f"response for unknown request {response.request_id}")
             require(not out[response.request_id] or out[response.request_id][-1].WhichOneof("result") != "done",
                     f"request {response.request_id}: results after Done")
+            if response.WhichOneof("result") == "progress":
+                require(response.progress.steps > steps.get(response.request_id, 0),
+                        f"request {response.request_id}: Progress steps must rise, got {response.progress.steps}")
+                steps[response.request_id] = response.progress.steps
+                continue
             out[response.request_id].append(response)
         for rid, responses in out.items():
             kinds = [r.WhichOneof("result") for r in responses]
