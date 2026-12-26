@@ -16,7 +16,8 @@ The operation API is the fake cloud's (the engine's fake provider,
 codec profile, tag index), ``whoami``, ``create``, ``read``, ``update``,
 ``delete``, ``tag``, ``untag``, ``list`` (selectors ``by_ids``,
 ``by_natural_key``, ``by_owner``, ``children_of``, ``unowned_since``,
-``inventory``), ``poll``, ``find_by_token``, ``owned_types``, ``events``,
+``inventory``; a listing selector may answer in pages: ``next_token``, sent
+back as ``next_token`` for the next page, ``list_pages``), ``poll``, ``find_by_token``, ``owned_types``, ``events``,
 ``put_secret``, ``get_secret``, ``secret_meta``, ``kms_wrap``,
 ``kms_unwrap``; each call may carry ``auth`` (``{phase, credentials}``, the
 caller: ``CloudSession``). A cloud whose ``config`` says ``update_applied``
@@ -28,6 +29,11 @@ without the key never gets it. Reads and mutations answer *views*
 ``{pid, type, identifier, properties, etag, created_at, status}``;
 mutations ``{"done": view}`` or ``{"pending": {token, identifier}}``.
 Values cross the wire as JSON (``JsonValue``).
+
+``ObserveBatch`` sends ``Progress`` after every call of the operation API
+made for a request (and every ``progress.step()`` the cloud code reports): a
+provider may declare ``capabilities.observe_progress`` (05 § observe,
+silence timeout).
 
 When ``config`` says ``extension: false``, every RPC answers gRPC
 ``UNIMPLEMENTED``: the provider then looks like a plain Terraform provider
@@ -51,15 +57,18 @@ and the check it advertises. ``Permissions`` and
 from __future__ import annotations
 
 import base64
+import contextvars
 import json
+import queue
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any, Protocol
 
 import grpc
 from google.protobuf import duration_pb2, timestamp_pb2
 
+from . import progress
 from .errors import CloudError
 from .functions import Function, Functions  # noqa: F401 - Functions: the constructor's type
 from .gen.buldoz.v1 import extension_pb2 as pb
@@ -77,7 +86,7 @@ from .registry import Registry, TypeSpec, strip_paths
 from .tags import dropped_tags, put_tags, tag_map, tags_in_format, tags_list
 
 __all__ = ["CODECS", "PHASE_NAMES", "CloudClient", "CloudError", "CloudSession", "Extension", "error_pb",
-           "from_jv", "instance_of", "jv", "path_of", "tags_dict", "tags_value", "ts"]
+           "from_jv", "instance_of", "jv", "list_pages", "path_of", "tags_dict", "tags_value", "ts"]
 
 # 05 error taxonomy (class names of CloudError) → proto enum.
 ERROR_CLASSES = {
@@ -200,7 +209,28 @@ class CloudSession:
         out = {k: v for k, v in params.items() if v is not None}
         if self._auth is not None:
             out["auth"] = self._auth
-        return self._client.cloud(op, **out)
+        result = self._client.cloud(op, **out)
+        progress.step()  # 05 § observe: one step of the running ObserveBatch request
+        return result
+
+
+class _Failed:
+    """An exception of ``ObserveBatch``'s helper thread, raised again on the answering one."""
+
+    def __init__(self, exc: BaseException):
+        self.exc = exc
+
+
+def list_pages(cloud: CloudSession, /, **params: Any) -> Iterator[dict[str, Any]]:
+    """The pages of one ``list`` call: a listing selector may answer
+    ``next_token``, sent back for the next page until a page has none."""
+    token = None
+    while True:
+        page = cloud.cloud("list", **params, next_token=token)
+        yield page
+        token = page.get("next_token")
+        if not token:
+            return
 
 
 # --------------------------------------------------------------------------- extension
@@ -348,17 +378,65 @@ class Extension(pb_grpc.ExtensionServicer):
     # -- observe ---------------------------------------------------------------------
 
     def ObserveBatch(self, request, context) -> Iterator[pb.ObserveBatchResponse]:  # noqa: N802
+        """05 § observe. The requests are read on a helper thread while this one
+        answers: besides the results, a ``Progress`` per step of a request (each
+        operation API call, each ``progress.step()``), so the engine's silence
+        timeout only ends a stream that stopped moving."""
         self._gate(context, request.backend)
         instance = self._instance(request.backend)
-        for req in request.requests:
-            spec = self._spec(req.type, context)
-            rid = req.request_id
+        specs = [self._spec(req.type, context) for req in request.requests]
+        cloud = self._cloud(request)
+        out: queue.SimpleQueue = queue.SimpleQueue()
+        stopped = threading.Event()
+        end = object()
+
+        def reporter(rid: int) -> Callable[[], None]:
+            steps = 0
+            lock = threading.Lock()  # cloud code may report from its own threads (copied contexts)
+
+            def report() -> None:
+                nonlocal steps
+                if stopped.is_set():
+                    raise progress.Stopped
+                with lock:  # numbered and queued in one go: the steps rise in the stream
+                    steps += 1
+                    out.put(pb.ObserveBatchResponse(request_id=rid, progress=pb.ObserveBatchResponse.Progress(
+                        steps=steps)))
+
+            return report
+
+        def read_all() -> None:
             try:
-                yield from self._observe_one(rid, spec, instance, req, self._cloud(request))
-            except CloudError as exc:
-                yield pb.ObserveBatchResponse(request_id=rid, partial=pb.ObserveBatchResponse.Partial(
-                    error=error_pb(exc)))
-            yield pb.ObserveBatchResponse(request_id=rid, done=pb.ObserveBatchResponse.Done())
+                for spec, req in zip(specs, request.requests, strict=True):
+                    rid = req.request_id
+                    with progress.reporting(reporter(rid)):
+                        try:
+                            for resp in self._observe_one(rid, spec, instance, req, cloud):
+                                out.put(resp)
+                        except CloudError as exc:
+                            out.put(pb.ObserveBatchResponse(request_id=rid, partial=pb.ObserveBatchResponse.Partial(
+                                error=error_pb(exc))))
+                    if stopped.is_set():
+                        return
+                    out.put(pb.ObserveBatchResponse(request_id=rid, done=pb.ObserveBatchResponse.Done()))
+            except progress.Stopped:
+                pass
+            except BaseException as exc:  # noqa: BLE001 - raised again on the answering thread
+                out.put(_Failed(exc))
+            finally:
+                out.put(end)
+
+        # the context (contextvars) of this call goes with the work: cloud code may keep its own there
+        worker = threading.Thread(target=contextvars.copy_context().run, args=(read_all,), daemon=True,
+                                  name="observe-batch")
+        worker.start()
+        try:
+            while (item := out.get()) is not end:
+                if isinstance(item, _Failed):
+                    raise item.exc
+                yield item
+        finally:
+            stopped.set()  # the engine went away (or we failed): the helper stops at its next step
 
     def _observe_one(self, rid: int, spec: TypeSpec, instance: dict[str, Any], req, cloud: CloudSession) -> Iterator:
         which = req.WhichOneof("selector")
@@ -408,8 +486,8 @@ class Extension(pb_grpc.ExtensionServicer):
                                           "marker_prefixes": ["buldoz:", "buldoz-"]}}
         else:  # inventory (06): unowned objects matching the filter
             selector = {"inventory": from_jv(req.inventory.filter) or {}}
-        found = cloud.cloud("list", instance=instance, type=spec.name, selector=selector)
-        yield from emit(found["items"])
+        for page in list_pages(cloud, instance=instance, type=spec.name, selector=selector):
+            yield from emit(page["items"])
 
     def OwnedTypes(self, request, context):  # noqa: N802
         """05 § owned_types (proposal): the cloud's tag index, one call for every type."""
@@ -470,9 +548,9 @@ class Extension(pb_grpc.ExtensionServicer):
         if hint:
             read(hint)
         if request.ownership_tags and spec.tag_property and "by_owner" in spec.selectors and spec.bulk:
-            found = cloud.cloud("list", instance=instance, type=spec.name,
-                                selector={"by_owner": {"tags": dict(request.ownership_tags)}})
-            out.update({v["pid"]: v for v in found["items"]})
+            for page in list_pages(cloud, instance=instance, type=spec.name,
+                                   selector={"by_owner": {"tags": dict(request.ownership_tags)}}):
+                out.update({v["pid"]: v for v in page["items"]})
         if spec.natural_key and all(k in desired for k in spec.natural_key):
             key = {k: desired[k] for k in spec.natural_key}
             if spec.bulk and "by_natural_key" in spec.selectors:
