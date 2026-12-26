@@ -70,6 +70,7 @@ def test_describe_carries_the_compiled_entries(stub):
     assert resp.contract == 1
     assert not resp.identity_config  # no account/region parts in pids (19)
     assert resp.concurrency.max_inflight == 8
+    assert resp.capabilities.observe_progress  # 05 § observe, silence timeout (Antoine 12-26)
     assert sorted(resp.types) == ["hooks:Marker", "hooks:Webhook"]
     for name, info in resp.types.items():
         entry = json.loads(info.entry.json)
@@ -193,6 +194,10 @@ def test_create_read_update_delete_with_markers_and_prior(worker):
             done.identifier, _jv({"hook_id": "wh-missing"})]))]), timeout=10))
     kinds = [(r.request_id, r.WhichOneof("result")) for r in found]
     assert kinds.count((0, "observation")) == 1 and (1, "absent") in kinds and kinds.count((1, "observation")) == 1
+    # 05 § observe, silence timeout: a Progress after each call of the project's code, before the Done
+    for rid in (0, 1):
+        mine = [k for r, k in kinds if r == rid]
+        assert "progress" in mine and mine.index("progress") < mine.index("done")
     who = stub.Identify(pb.IdentifyRequest(phase=pb.PHASE_OBSERVE, backend=BACKEND, type="hooks:Webhook",
                                            mode=pb.IdentifyRequest.RECOVER, ownership_tags=markers), timeout=10)
     assert who.WhichOneof("result") == "found" and who.found.pid == done.pid

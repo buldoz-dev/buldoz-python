@@ -469,7 +469,9 @@ class ProjectExtension(Extension):
             identity_config=[],  # no account/region parts in pids (19 § Plan and apply semantics)
             types={name: pb.TypeInfo(registry_entry_hash=self._index[name], entry=jv(entry))
                    for name, entry in sorted(self.entries.items())},
-            capabilities=pb.Capabilities(),
+            # 05 § observe, silence timeout (Antoine 12-26): the SDK's ObserveBatch sends a
+            # Progress after every call of the project's code (and its progress.step())
+            capabilities=pb.Capabilities(observe_progress=True),
             ownership_codec=self._codec(None),
             pid_format=f"{self.kind}/<type>/<JCS of the identifier>",
             concurrency=pb.Concurrency(max_inflight=8),  # 19 § The worker (default)
