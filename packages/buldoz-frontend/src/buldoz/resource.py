@@ -633,6 +633,11 @@ class Resource:
         lifecycle = _lifecycle(info, opts, origin)
         if lifecycle:
             node["lifecycle"] = lifecycle
+        # 12 § B5: a component in depends_on stands for the resources under it, expanded when synth ends
+        from .components import ComponentResource, check_not_inside
+
+        check_not_inside(opts.depends_on, address, "resource", origin)
+        self._depends_on_components = [d for d in opts.depends_on if isinstance(d, ComponentResource)]
         aliases = _aliases(opts.aliases, resource_name, key, prefix, origin)
         for stack, previous in inherited["alias_prefixes"]:  # the parent component's previous prefixes
             alias = {"address": f"{previous}/{segment}", **({"stack": stack} if stack is not None else {})}
@@ -816,12 +821,17 @@ def _lifecycle(info: _TypeInfo, opts: ResourceOptions, origin: Any) -> dict[str,
     if opts.delete_before_replace:
         out["create_before_destroy"] = False
     if opts.depends_on:
+        from .components import ComponentResource
+
         addresses = []
         for dep in opts.depends_on:
+            if isinstance(dep, ComponentResource):
+                continue  # its resources, when synth ends (components.expand_component_dependencies)
             if not isinstance(dep, Resource):
-                raise BuldozError("depends_on takes resources", origin, code="fe.invalid_option")
+                raise BuldozError("depends_on takes resources and components", origin, code="fe.invalid_option")
             addresses.append(dep.address)
-        out["depends_on"] = sorted(set(addresses))
+        if addresses:
+            out["depends_on"] = sorted(set(addresses))
     if opts.custom_timeouts is not None:
         timeouts = opts.custom_timeouts
         if isinstance(timeouts, Mapping):

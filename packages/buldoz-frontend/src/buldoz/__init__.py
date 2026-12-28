@@ -2,7 +2,7 @@
 
 Pulumi-style surface (12 § B): ``ResourceOptions``, ``Output``, ``Config``,
 ``export``, ``get_stack``, ``get_project``, ``secret_ref``, ``cel``,
-``nonsensitive``, ``ComponentResource``, ``group``, ``StackReference``,
+``nonsensitive``, ``ComponentResource``, ``group``, ``default_provider``, ``StackReference``,
 ``Input``/``Inputs`` (type aliases), ``log``, ``fn`` (the built-in
 functions, 20); resources live in ``buldoz.providers.<ns>``, a namespace's
 provider functions in ``buldoz.providers.<ns>.fn``.
@@ -28,6 +28,7 @@ if TYPE_CHECKING:  # what editors and type checkers see; at run time the names l
     from .api import lookup as lookup
     from .api import moved_out as moved_out
     from .components import ComponentResource as ComponentResource
+    from .components import default_provider as default_provider
     from .components import group as group
     from .compound import PropertyHandle as PropertyHandle
     from .config import Config as Config
@@ -74,6 +75,7 @@ _EXPORTS = {
     "Provider": ("resource", "Provider"),
     "ComponentResource": ("components", "ComponentResource"),
     "group": ("components", "group"),
+    "default_provider": ("components", "default_provider"),
     "StackReference": ("stackref", "StackReference"),
     "StackReferenceOutputDetails": ("stackref", "StackReferenceOutputDetails"),
     "BuldozError": ("_program", "BuldozError"),

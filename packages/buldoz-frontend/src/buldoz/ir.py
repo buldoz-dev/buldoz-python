@@ -45,6 +45,9 @@ def build_ir() -> dict[str, Any]:
             from .compound import check_deferred_required
 
             check_deferred_required(resource)
+    from .components import expand_component_dependencies
+
+    expand_component_dependencies()  # 12 § B5: components in depends_on → the resources under them
     hello = runtime.hello()
     root = program_root()
     entry = state.entry or (sys.argv[0] if sys.argv and sys.argv[0] else None)
