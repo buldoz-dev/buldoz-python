@@ -80,7 +80,13 @@ bundle built before them has none.
   cannot both be `"worker"`. Use `"worker-role"`, `"worker"`.
 - Inside a `ComponentResource`, a child's address is prefixed by the
   component's name (`net/vpc`): `aws.ec2.VPC("vpc", opts=ResourceOptions(parent=self))`
-  is enough, no need for `f"{name}-vpc"`.
+  is enough, no need for `f"{name}-vpc"`. `ComponentResource(t, name, props,
+  opts, key="eu")` (Buldoz) makes the segment `name:eu`, as `key=` on a
+  resource: one instance of a repeated component.
+- A component in `depends_on` stands for every resource under it (nested
+  components' and later ones included). `component.provider_for("aws")` is
+  the provider its children get; `buldoz.default_provider("aws")` the one a
+  top-level resource gets.
 - Physical names are **autonamed deterministically** (`uploads-h6le5um`)
   when the naming property is not set, and known at plan. Changing an
   address recreates the resource unless an alias says otherwise.

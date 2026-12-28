@@ -1,7 +1,7 @@
 """Components (12 § B5): ``ComponentResource`` and the ``group()`` sugar.
 
-A component contributes one address segment (its name) to its children and
-has no IR node of its own; its type is kept in each child's
+A component contributes one address segment (its name, ``name:key`` with
+``key=``, as a resource's) to its children and has no IR node of its own; its type is kept in each child's
 ``origin.components`` for display. As in Pulumi, a component's options reach
 its children, recursively, unless a child sets its own:
 
@@ -14,6 +14,13 @@ its children, recursively, unless a child sets its own:
 
 Options that only make sense on a node (``ignore_changes``, ``import_``,
 ``custom_timeouts``…) are refused on a component.
+
+A component given in ``depends_on`` (of a resource or of a component) stands
+for every resource declared under it, nested components' included, also those
+declared after the dependent: the addresses are expanded when synth ends
+(``expand_component_dependencies``), the IR names resources only.
+``component.provider_for(ns)`` is the provider its children of namespace
+``ns`` get; ``default_provider(ns)`` the one a top-level resource gets.
 """
 
 from __future__ import annotations
@@ -26,7 +33,8 @@ from ._program import BuldozError, program
 from .options import ResourceOptions
 from .origin import node_origin
 
-__all__ = ["ComponentResource", "group", "moved_from_aliases", "parent_of", "providers_of", "components_of"]
+__all__ = ["ComponentResource", "group", "default_provider", "moved_from_aliases", "parent_of", "providers_of",
+           "components_of", "resources_under"]
 
 # Options of a node with no meaning on a component (it has no node).
 _NODE_ONLY = ("ignore_changes", "replace_on_changes", "replacement_trigger", "delete_before_replace",
@@ -34,16 +42,21 @@ _NODE_ONLY = ("ignore_changes", "replace_on_changes", "replacement_trigger", "de
 
 
 class ComponentResource:
-    """A group of resources with a type and a name, as in Pulumi."""
+    """A group of resources with a type and a name, as in Pulumi.
+
+    ``key=`` (Buldoz, as on a resource) gives the component the address segment
+    ``name:key`` (01): one instance of a repeated component, e.g. a Terraform
+    module call with ``count`` or ``for_each``. A subclass forwards it:
+    ``super().__init__("acme:index:Net", name, None, opts, key=key)``."""
 
     def __init__(self, t: str, name: str, props: Any = None, opts: ResourceOptions | None = None,
-                 remote: bool = False):
+                 remote: bool = False, *, key: str | None = None):
         origin = node_origin()
         if remote:
             raise BuldozError("remote components are not supported (12 § B9)", origin, code="fe.unsupported")
         if not isinstance(t, str) or not t:
             raise BuldozError("ComponentResource needs a type string, e.g. 'acme:index:Network'", origin, code="fe.invalid_option")
-        self._declare(t, name, None, opts, origin)
+        self._declare(t, name, key, opts, origin)
 
     def _declare(self, t: str, name: str, key: str | None, opts: ResourceOptions | None, origin: Any) -> None:
         from .resource import Resource, _check_no_token, address_segment
@@ -69,10 +82,11 @@ class ComponentResource:
         self._protect = opts.protect if opts.protect is not None else inherited["protect"]
         self._retain_on_delete = (opts.retain_on_delete if opts.retain_on_delete is not None
                                   else inherited["retain_on_delete"])
-        for dep in opts.depends_on:
-            if not isinstance(dep, Resource):
-                raise BuldozError("depends_on takes resources", origin, code="fe.invalid_option")
         self._depends_on = [*inherited["depends_on"], *opts.depends_on]
+        for dep in opts.depends_on:
+            if not isinstance(dep, (Resource, ComponentResource)):
+                raise BuldozError("depends_on takes resources and components", origin, code="fe.invalid_option")
+        check_not_inside(opts.depends_on, self._address_prefix, "component", origin)
         self._alias_prefixes = _alias_prefixes(self, name, key, segment, opts.aliases, parent, origin)
         state = program()
         if self._address_prefix in state.components:
@@ -86,6 +100,16 @@ class ComponentResource:
 
     def register_outputs(self, outputs: Mapping[str, Any] | None = None) -> None:
         """Accepted for Pulumi compatibility; components have no outputs of their own."""
+
+    def provider_for(self, ns: str) -> Any:
+        """The provider of namespace ``ns`` this component's children get when
+        they name none (12 § B5): the one passed down by ``providers=`` /
+        ``provider=`` (here or on an enclosing component), else the program's
+        default (``default_provider(ns)``)."""
+        origin = node_origin()
+        if not isinstance(ns, str) or not ns:
+            raise BuldozError("provider_for() takes a namespace, e.g. 'aws'", origin, code="fe.invalid_option")
+        return self._providers.get(ns) or _program_default(ns, origin)
 
     @property
     def address_prefix(self) -> str:
@@ -106,6 +130,58 @@ class _Group(ComponentResource):
             raise BuldozError("group(moved_from=) takes Stack(name, prefix)", origin, code="fe.invalid_option")
         self._moved_from = moved_from
         self._declare("buldoz:index:Group", name, key, opts, origin)
+
+
+def default_provider(ns: str) -> Any:
+    """The provider of namespace ``ns`` a resource declared outside any
+    component gets when it names none (12 § B6): ``<ns>.default`` from the
+    config keys, else the only declared provider of ``ns`` (``fe.no_provider``
+    / ``fe.ambiguous_provider`` otherwise, as for the resource)."""
+    origin = node_origin()
+    if not isinstance(ns, str) or not ns:
+        raise BuldozError("default_provider() takes a namespace, e.g. 'aws'", origin, code="fe.invalid_option")
+    return _program_default(ns, origin)
+
+
+def _program_default(ns: str, origin: Any) -> Any:
+    from .resource import _default_provider
+
+    return _default_provider(ns, origin)
+
+
+def check_not_inside(depends_on: list[Any], address: str, what: str, origin: Any) -> None:
+    """A component in ``depends_on`` cannot contain the dependent: it would
+    depend on itself (12 § B5)."""
+    for dep in depends_on:
+        if isinstance(dep, ComponentResource) and address.startswith(dep._address_prefix + "/"):
+            raise BuldozError(
+                f"{what} {address!r} cannot depend on component {dep._address_prefix!r}, which contains it",
+                origin, code="fe.invalid_option",
+            )
+
+
+def resources_under(component: ComponentResource) -> list[str]:
+    """Addresses of the resources declared under ``component`` so far, nested
+    components' included, sorted."""
+    prefix = component._address_prefix + "/"
+    return sorted(a for a in program().resources if a.startswith(prefix))
+
+
+def expand_component_dependencies() -> None:
+    """When synth ends: each component a resource depends on becomes the
+    addresses of the resources under it (12 § B5)."""
+    for resource in program().resources.values():
+        components = getattr(resource, "_depends_on_components", None)
+        if not components:
+            continue
+        lifecycle = resource._node.setdefault("lifecycle", {})
+        addresses = set(lifecycle.get("depends_on", []))
+        for component in components:
+            addresses.update(resources_under(component))
+        if addresses:
+            lifecycle["depends_on"] = sorted(addresses)
+        elif not lifecycle:
+            del resource._node["lifecycle"]
 
 
 def inherited_options(parent: Any) -> dict[str, Any]:
