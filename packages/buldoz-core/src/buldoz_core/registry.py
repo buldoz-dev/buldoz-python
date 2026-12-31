@@ -97,6 +97,9 @@ class TfMap:
     types: dict[str, dict[str, Any]]
     data_sources: dict[str, dict[str, Any]]
     unusable: dict[str, str] = field(default_factory=dict)
+    # provider level: how a resource's own attribute names its account
+    # ({attr, format}, bdz import terraform), None when the map has none
+    account_from: dict[str, Any] | None = None
 
 
 def registry_entry_schema() -> dict[str, Any]:
@@ -301,7 +304,8 @@ class Bundle:
             if problems:
                 raise RegistryError([Diagnostic("registry.tfmap_invalid", f"tfmap.json: {e.message}",
                                                 tuple(e.absolute_path)) for e in problems])
-            return TfMap(provider, version, doc.get("types", {}), doc.get("data_sources", {}))
+            return TfMap(provider, version, doc.get("types", {}), doc.get("data_sources", {}),
+                         account_from=doc.get("account_from"))
         neutral = {"tfmap_version": TFMAP_VERSION, "provider": provider, "types": {}}
         usable: dict[str, dict[str, dict[str, Any]]] = {kind: {} for kind in _TFMAP_KINDS}
         unusable: dict[str, str] = {}
@@ -315,7 +319,11 @@ class Bundle:
                     unusable[f"{kind}.{name}"] = problems[0].message
                 else:
                     usable[kind][name] = entry
-        return TfMap(provider, version, usable["types"], usable["data_sources"], unusable)
+        account_from = doc.get("account_from")
+        if account_from is not None and list(validator.iter_errors({**neutral, "account_from": account_from})):
+            unusable["account_from"] = "fails the vocabulary this loader knows"
+            account_from = None
+        return TfMap(provider, version, usable["types"], usable["data_sources"], unusable, account_from)
 
     def __contains__(self, type_name: str) -> bool:
         return type_name in self.index

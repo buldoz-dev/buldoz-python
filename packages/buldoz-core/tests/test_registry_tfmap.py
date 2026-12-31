@@ -40,6 +40,7 @@ def test_fake_bundle_carries_the_twins_map():
                                                                                "partition": "partition"}
     assert tfmap.unusable == {}
     assert {e["target"]["type"] for e in tfmap.types.values()} == set(Bundle.open(FAKE).types())
+    assert tfmap.account_from == {"attr": "Arn", "format": "arn:$partition:$service:$region:$account:$resource"}
 
 
 def test_a_bundle_without_a_map(tmp_path):
@@ -79,6 +80,10 @@ def test_a_newer_version_is_read_entry_by_entry(tmp_path):
     assert sorted(tfmap.unusable) == ["data_sources.fake_caller_identity", "types.fake_tagged"]
     assert "fake_tagged" not in tfmap.types and "fake_named" in tfmap.types
     assert tfmap.data_sources == {}
+    assert tfmap.account_from == {"attr": "Arn", "format": "arn:$partition:$service:$region:$account:$resource"}
+    doc["account_from"]["pattern"] = "arn:.*"  # a key this loader does not know: the rule is unusable
+    tfmap = Bundle.open(_copy_with_tfmap(tmp_path / "again", doc)).tfmap()
+    assert tfmap.account_from is None and "account_from" in tfmap.unusable
 
 
 def test_address_map_validator():
@@ -87,6 +92,9 @@ def test_address_map_validator():
                {"tf": "fake_tagged.this[<k>]", "key": "slug",
                 "nodes": [{"address": "this:<k>", "type": "fake:Tagged", "backend": "fake.default"}]},
                {"tf": "data.fake_caller_identity.current", "skip": "data source"}]}
+    assert validator("tf-address-map").is_valid(doc)
+    doc["state"] = {"backend": "s3", "bucket": "example-state", "key": "demo/app", "region": "eu-west-3"}
+    doc["accounts"] = {"fake.default": "default_account"}
     assert validator("tf-address-map").is_valid(doc)
     doc["entries"][0]["nodes"] = []
     assert not validator("tf-address-map").is_valid(doc)
