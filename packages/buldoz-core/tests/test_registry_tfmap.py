@@ -81,6 +81,9 @@ def test_a_newer_version_is_read_entry_by_entry(tmp_path):
     assert "fake_tagged" not in tfmap.types and "fake_named" in tfmap.types
     assert tfmap.data_sources == {}
     assert tfmap.account_from == {"attr": "Arn", "format": "arn:$partition:$service:$region:$account:$resource"}
+    doc["account_from"]["exclude"] = ["fake_target"]  # types that are no answer (buldoz a4dcae4)
+    tfmap = Bundle.open(_copy_with_tfmap(tmp_path / "exclude", doc)).tfmap()
+    assert tfmap.account_from["exclude"] == ["fake_target"] and "account_from" not in tfmap.unusable
     doc["account_from"]["pattern"] = "arn:.*"  # a key this loader does not know: the rule is unusable
     tfmap = Bundle.open(_copy_with_tfmap(tmp_path / "again", doc)).tfmap()
     assert tfmap.account_from is None and "account_from" in tfmap.unusable
