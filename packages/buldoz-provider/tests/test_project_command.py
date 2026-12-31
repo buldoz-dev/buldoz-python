@@ -33,6 +33,19 @@ def sha(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def seen(lines: list[str], *needles: str, timeout: float = 10.0) -> bool:
+    """Whether every needle shows in one captured stderr line, waiting for it: the worker's log lines come
+    on its stderr, read by another thread, and nothing orders them before the Apply reply (an engine waits
+    for the action's end line instead, `[bdz:<token>]`)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if any(all(n in line for n in needles) for line in list(lines)):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+
+
 @pytest.fixture
 def worker(tmp_path):
     root = tmp_path / "project"
@@ -99,8 +112,8 @@ def test_argv_runs_without_a_shell_with_environment_and_dir(worker):
     out = f"dev yes none none\n{root / 'sub'}\n".encode()
     assert created["stdout"] == sha(out) and created["stderr"] == sha(b"warn\n")
     assert len(created["id"]) == 32
-    assert any("create `sh -c" in line and "stdout: dev yes none none" in line for line in lines)
-    assert any("stderr: warn" in line for line in lines)
+    assert seen(lines, "create `sh -c", "stdout: dev yes none none")
+    assert seen(lines, "stderr: warn")
     # argv: no shell around it — the "$HOME" item is passed as is
     probe = props(apply(stub, pb.ApplyRequest.CREATE, desired={"create": ["printf", "%s", "$HOME"]}))
     assert probe["stdout"] == sha(b"$HOME")
@@ -149,7 +162,7 @@ def test_update_without_an_update_command_runs_nothing(worker, tmp_path):
     result = apply(stub, pb.ApplyRequest.UPDATE, identifier={"id": "x"}, desired={"create": f"touch {marker}"},
                    prior={"create": "true"})
     assert result.WhichOneof("result") == "done" and not marker.exists()
-    assert any("nothing runs" in line for line in lines)
+    assert seen(lines, "nothing runs")
 
 
 def test_a_non_zero_exit_is_fatal_with_the_stderr_tail(worker):
@@ -186,7 +199,7 @@ def test_callables_run_in_the_worker_from_a_code_dir(worker):
     created = props(apply(stub, pb.ApplyRequest.CREATE, desired={
         "create": {"call": "ops.tasks:seed"}, "environment": {"STAGE": "dev"}, "dir": "sub"}))
     assert created["stdout"] == sha(b"create dev None") and created["stderr"] == sha(b"")
-    assert any("seeding in sub" in line for line in lines)
+    assert seen(lines, "seeding in sub")
     updated = props(apply(stub, pb.ApplyRequest.UPDATE, identifier={"id": created["id"]},
                           desired={"create": "true", "update": {"call": "ops.tasks:seed"}}, prior={"dir": "sub"}))
     assert updated["stdout"] == sha(b"update None sub")
@@ -215,6 +228,7 @@ def test_secret_outputs_are_not_shown(worker):
     result = apply(stub, pb.ApplyRequest.CREATE, desired={"create": "true", "secret_outputs": ["stdout"]})
     marked = [[s.attribute_name for s in path.steps] for path in result.done.properties.sensitive_paths]
     assert marked == [["stdout"]]  # project.Secret: the engine seals it (generated), this object only
+    assert seen(lines, "<redacted> (10 bytes, sensitive)") and seen(lines, "shown-text")
     text = "\n".join(lines)
     assert "hidden-42" not in text and "<redacted> (10 bytes, sensitive)" in text and "shown-text" in text
     failed = apply(stub, pb.ApplyRequest.CREATE, desired={
@@ -285,8 +299,7 @@ def test_action_tags_fold_an_applys_lines_when_the_engine_asks(tmp_path):
         untagged = pb.ApplyRequest(phase=pb.PHASE_APPLY, backend=BACKEND, op=pb.ApplyRequest.CREATE, type=TYPE,
                                    desired=_jv({"create": "echo three"}))
         assert stub.Apply(untagged, timeout=30).WhichOneof("result") == "done"
-        time.sleep(0.2)
-        assert any(line.rstrip("\n").endswith("stdout: three") for line in lines)
+        assert seen(lines, "stdout: three")
         assert not any(line.startswith("[bdz:") for line in lines)
     finally:
         assert client.shutdown() == 0
